@@ -17,6 +17,9 @@ Replace `[agent-args]` with arguments supported by your agent, or omit them.
 The example uses the current directory as the workspace, inherits your shell
 environment for your existing login, and does not approve permission requests.
 
+See [supported harnesses and launch commands](docs/HARNESSES.md), including
+how to verify your installed version or add another ACP adapter.
+
 ## Use it from Rust
 
 ```rust,no_run
