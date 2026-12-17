@@ -1,2 +1,76 @@
-# soulsteads-acp
-ACP
+# Soulsteads ACP
+
+Run a local coding agent from Rust over the Agent Client Protocol. Bring a
+trusted ACP executable (or a harness adapter) and your own authenticated model
+profile. No chat platform, Soulsteads service, or model runtime is required.
+
+## Try it
+
+From this checkout, pass the prompt, executable, and then its normal ACP-mode
+arguments:
+
+```sh
+cargo run --locked --example ask -- 'Explain the layout of this workspace.' /absolute/path/to/agent [agent-args]
+```
+
+Replace `[agent-args]` with arguments supported by your agent, or omit them.
+The example uses the current directory as the workspace, inherits your shell
+environment for your existing login, and does not approve permission requests.
+
+## Use it from Rust
+
+```rust,no_run
+use soulsteads_acp::{Client, Launch};
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let options = Launch::new("/absolute/path/to/agent", std::env::current_dir()?);
+let client = Client::connect(options, None).await?;
+let session = client.new_session(vec![]).await?.session_id;
+let mut updates = client.subscribe();
+let result = client.start_prompt(session, vec!["Hello".into()])?.finish().await?;
+while let Ok(update) = updates.try_recv() {
+    println!("{}", update.update);
+}
+println!("{:?}", result.stop_reason);
+client.shutdown().await?;
+# Ok(())
+# }
+```
+
+For continuous output, drain the update receiver while waiting on the turn,
+as the terminal example does. Its bounded channel reports lag to the consumer.
+Pass MCP server declarations when creating or attaching a session. Loading or
+resuming existing sessions depends on what the agent implements; an error
+doesn't silently create a new session.
+
+## What it owns
+
+- Starts a direct subprocess, negotiates ACP v1, and bounds stdio frames.
+  The [official Rust SDK](https://github.com/agentclientprotocol/rust-sdk)
+  owns the protocol, schema, and JSON-RPC request dispatch.
+- Provides typed session and prompt requests, streams updates without stripping
+  extension fields, and supports one in-flight turn per subprocess. Explicit
+  cancellation is cooperative. A timeout requires a fresh connection, with
+  no automatic replay.
+- Cancels permission requests by default. A caller may provide a timed
+  `Permissions` callback to select an option explicitly offered by the agent
+  during the current turn. Client-side file and terminal capabilities aren't
+  advertised. This is not a sandbox: the executable runs with your OS
+  permissions. The library clears the inherited environment by default.
+- Stops and reaps the direct child on explicit shutdown. It doesn't guarantee
+  stopping descendant processes or undoing work.
+
+Development: `cargo test --locked --all-targets` runs independent JSON-RPC
+fixtures through real subprocess stdio. To also exercise a real Soulsteads
+Harness binary against a no-credentials model fixture:
+
+```sh
+cargo build --locked --example ask
+python3 scripts/smoke_harness.py target/debug/examples/ask /path/to/soulsteads-harness
+```
+
+Python is needed only for this optional integration check, not by the crate
+or the terminal example.
+
+Licensed under [Apache-2.0](LICENSE).
