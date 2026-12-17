@@ -2,7 +2,9 @@
 //! There is no model runtime, chat integration, or automatic approval.
 #![forbid(unsafe_code)]
 
+mod capture;
 mod wire;
+pub use capture::TextMode;
 
 use agent_client_protocol::schema::ProtocolVersion;
 pub use agent_client_protocol::schema::v1 as protocol;
@@ -77,6 +79,10 @@ pub enum Error {
     Timeout,
     #[error("another prompt is already in progress")]
     Busy,
+    #[error("text capture limit must be between 1 byte and 4 MiB")]
+    InvalidTextLimit,
+    #[error("turn exceeded its bounded text or tool-ID capture; no partial text returned")]
+    CaptureLimit,
 }
 
 impl From<agent_client_protocol::Error> for Error {
@@ -124,10 +130,10 @@ pub struct Client {
     prompt_timeout: Duration,
 }
 
-#[derive(Clone)]
 struct Turn {
     session: SessionId,
     cancel: watch::Sender<bool>,
+    capture: Option<capture::Capture>,
 }
 
 #[derive(Default)]
@@ -171,6 +177,7 @@ impl Client {
         let coordinator = Arc::new(Coordinator::default());
         let events = updates.clone();
         let turns = coordinator.clone();
+        let capture_turns = coordinator.clone();
         let approval_timeout = options.permission_timeout;
         let driver = tokio::spawn(async move {
             let _ = agent_client_protocol::Client.builder()
@@ -179,7 +186,15 @@ impl Client {
                         && let Some(id) = message.params.get("sessionId").and_then(Value::as_str)
                         && let Some(update) = message.params.get("update")
                     {
-                        let _ = events.send(Update { session_id: SessionId::new(id), update: update.clone() });
+                        if let Some(turn) = capture_turns.turn.lock().unwrap().as_mut()
+                            && turn.session.0.as_ref() == id
+                            && let Some(capture) = turn.capture.as_mut()
+                        {
+                            capture.update(update);
+                        }
+                        if events.receiver_count() > 0 {
+                            let _ = events.send(Update { session_id: SessionId::new(id), update: update.clone() });
+                        }
                     }
                     Ok(())
                 }, agent_client_protocol::on_receive_notification!())
@@ -334,6 +349,30 @@ impl Client {
         session: SessionId,
         prompt: Vec<ContentBlock>,
     ) -> Result<Prompt, Error> {
+        self.start(session, prompt, None).map(Prompt)
+    }
+
+    /// Capture bounded text as updates arrive, without relying on a broadcast
+    /// subscriber to keep up. The caller still owns stop-reason and output
+    /// validation. An exceeded bound fails closed instead of returning partial
+    /// output. The cap applies in bytes to every retained segment.
+    pub fn start_text_prompt(
+        &self,
+        session: SessionId,
+        prompt: Vec<ContentBlock>,
+        mode: TextMode,
+        max_text_bytes: usize,
+    ) -> Result<TextPrompt, Error> {
+        let capture = capture::Capture::new(mode, max_text_bytes)?;
+        self.start(session, prompt, Some(capture)).map(TextPrompt)
+    }
+
+    fn start(
+        &self,
+        session: SessionId,
+        prompt: Vec<ContentBlock>,
+        capture: Option<capture::Capture>,
+    ) -> Result<JoinHandle<Result<Completed, Error>>, Error> {
         let mut active = self.coordinator.turn.lock().unwrap();
         self.available()?;
         if active.is_some() {
@@ -344,26 +383,30 @@ impl Client {
         *active = Some(Turn {
             session: session.clone(),
             cancel: cancel.clone(),
+            capture,
         });
         let response = connection
             .send_request(PromptRequest::new(session.clone(), prompt))
             .block_task();
         let coordinator = self.coordinator.clone();
         let deadline = self.prompt_timeout;
-        Ok(Prompt(tokio::spawn(async move {
+        Ok(tokio::spawn(async move {
             let result = tokio::time::timeout(deadline, response).await;
             let mut active = coordinator.turn.lock().unwrap();
             cancel.send_replace(true);
-            *active = None;
+            let capture = active.take().and_then(|turn| turn.capture);
             match result {
-                Ok(response) => response.map_err(Into::into),
+                Ok(response) => Ok(Completed {
+                    response: response?,
+                    capture,
+                }),
                 Err(_) => {
                     coordinator.unusable.store(true, Ordering::Release);
                     let _ = connection.send_notification(CancelNotification::new(session));
                     Err(Error::Timeout)
                 }
             }
-        })))
+        }))
     }
 
     /// Signal cancellation only for the indicated in-flight session. This is a
@@ -402,10 +445,38 @@ impl Drop for Client {
 }
 
 /// Join handle for an in-flight prompt. Drop detaches the wait, not the turn.
-pub struct Prompt(JoinHandle<Result<PromptResponse, Error>>);
+pub struct Prompt(JoinHandle<Result<Completed, Error>>);
+
+struct Completed {
+    response: PromptResponse,
+    capture: Option<capture::Capture>,
+}
 
 impl Prompt {
     pub async fn finish(self) -> Result<PromptResponse, Error> {
-        self.0.await.map_err(|_| Error::Closed)?
+        self.0
+            .await
+            .map_err(|_| Error::Closed)?
+            .map(|done| done.response)
+    }
+}
+
+/// A running turn configured for one-shot, bounded assistant text collection.
+pub struct TextPrompt(JoinHandle<Result<Completed, Error>>);
+
+/// Captured text and the original agent's protocol stop reason.
+pub struct TextResponse {
+    pub response: PromptResponse,
+    pub text: String,
+}
+
+impl TextPrompt {
+    pub async fn finish(self) -> Result<TextResponse, Error> {
+        let done = self.0.await.map_err(|_| Error::Closed)??;
+        let text = done.capture.ok_or(Error::Closed)?.finish()?;
+        Ok(TextResponse {
+            response: done.response,
+            text,
+        })
     }
 }

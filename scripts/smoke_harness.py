@@ -11,6 +11,7 @@ import threading
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("ask_binary", type=lambda value: pathlib.Path(value).resolve(strict=True))
 parser.add_argument("harness_binary", type=lambda value: pathlib.Path(value).resolve(strict=True))
+parser.add_argument("--capture", action="store_true", help="Use the bounded workflow text path")
 args = parser.parse_args()
 
 calls = []
@@ -50,7 +51,7 @@ tools = []
     server.start()
     try:
         out=subprocess.run([
-            str(args.ask_binary), 'Say hello.',
+            str(args.ask_binary), *(['--capture'] if args.capture else []), 'Say hello.',
             str(args.harness_binary),
             '--config', str(config), '--home', str(folder/'state'), 'acp',
         ], cwd=folder, capture_output=True,text=True,timeout=30)
@@ -63,4 +64,5 @@ tools = []
     assert "EndTurn" in out.stderr
     assert len(calls) == 1 and calls[0][0] == "/v1/chat/completions"
     assert "Say hello." in json.dumps(calls[0][1]["messages"])
-    print("Real ACP session and streamed reply from native Harness; one local model fixture call")
+    mode = "bounded capture" if args.capture else "streamed updates"
+    print(f"Real ACP session from native Harness via {mode}; one local model fixture call")

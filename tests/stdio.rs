@@ -1,6 +1,6 @@
 //! Exercise the public crate against a real child and independent JSON fixtures.
 use serde_json::{Value, json};
-use soulsteads_acp::{Client, Error, Launch, Permissions, protocol::*};
+use soulsteads_acp::{Client, Error, Launch, Permissions, TextMode, protocol::*};
 use std::{
     io::{BufRead, Write},
     time::Duration,
@@ -41,6 +41,39 @@ fn fixture(case: &str) {
                 pending = v["id"].clone();
                 session = v["params"]["sessionId"].as_str().unwrap().to_owned();
                 if case == "hang-turn" {
+                    continue;
+                }
+                if case == "capture" {
+                    let update = |sid: &str, payload: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":payload}});
+                    let chunk = |text| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
+                    send(update(&session, chunk("planning ")));
+                    send(update(
+                        &session,
+                        json!({"sessionUpdate":"tool_call","toolCallId":"a"}),
+                    ));
+                    send(update(&session, chunk("intermediate ")));
+                    send(update(
+                        &session,
+                        json!({"sessionUpdate":"tool_call","toolCallId":"b"}),
+                    ));
+                    send(update(&session, chunk("final ")));
+                    send(update("another-session", chunk("foreign")));
+                    send(update(
+                        &session,
+                        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"not output"}}),
+                    ));
+                    send(update(
+                        &session,
+                        json!({"sessionUpdate":"tool_call","toolCallId":"b"}),
+                    ));
+                    send(update(
+                        &session,
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed"}),
+                    ));
+                    for _ in 0..400 {
+                        send(update(&session, chunk("é")));
+                    }
+                    send(response(json!({"stopReason":"end_turn"})));
                     continue;
                 }
                 send(
@@ -182,6 +215,54 @@ async fn main() {
     assert!(!client.cancel(&session).unwrap());
     client.shutdown().await.unwrap();
 
+    let client = Client::connect(launch("capture"), None).await.unwrap();
+    let session = client.new_session(vec![]).await.unwrap().session_id;
+    let mut listener = client.subscribe();
+    let final_text = format!("final {}", "é".repeat(400));
+    let completed = client
+        .start_text_prompt(
+            session.clone(),
+            vec![],
+            TextMode::AfterLastTool,
+            final_text.len(),
+        )
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(completed.response.stop_reason, StopReason::EndTurn);
+    assert_eq!(completed.text, final_text);
+    assert!(matches!(
+        listener.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ));
+    assert!(matches!(
+        client.start_text_prompt(session.clone(), vec![], TextMode::All, 0),
+        Err(Error::InvalidTextLimit)
+    ));
+    assert!(matches!(
+        client
+            .start_text_prompt(
+                session.clone(),
+                vec![],
+                TextMode::AfterLastTool,
+                final_text.len() - 1
+            )
+            .unwrap()
+            .finish()
+            .await,
+        Err(Error::CaptureLimit)
+    ));
+    let all = format!("planning intermediate {final_text}");
+    let completed = client
+        .start_text_prompt(session, vec![], TextMode::All, all.len())
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(completed.text, all);
+    client.shutdown().await.unwrap();
+
     let mut fast_timeout = launch("hang-turn");
     fast_timeout.prompt_timeout = Duration::from_millis(80);
     let client = Client::connect(fast_timeout, None).await.unwrap();
@@ -207,5 +288,7 @@ async fn main() {
         Err(Error::Timeout)
     ));
     assert!(Client::connect(launch("oversized"), None).await.is_err());
-    println!("ACP stdio lifecycle, permissions, cancellation, and framing passed");
+    println!(
+        "ACP stdio lifecycle, permissions, cancellation, framing, and bounded text capture passed"
+    );
 }

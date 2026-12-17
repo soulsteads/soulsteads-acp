@@ -44,6 +44,9 @@ Pass MCP server declarations when creating or attaching a session. Loading or
 resuming existing sessions depends on what the agent implements; an error
 doesn't silently create a new session.
 
+For one-shot jobs, see [bounded text capture for workflow hosts](docs/WORKFLOW-HOSTS.md).
+This path collects text independently of the live-update subscriber.
+
 ## What it owns
 
 - Starts a direct subprocess, negotiates ACP v1, and bounds stdio frames.

@@ -1,12 +1,16 @@
-use soulsteads_acp::{Client, Launch};
+use soulsteads_acp::{Client, Launch, TextMode};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    let capture = args.peek().is_some_and(|arg| arg == "--capture");
+    if capture {
+        args.next();
+    }
     let prompt = args
         .next()
         .and_then(|s| s.into_string().ok())
-        .ok_or("Usage: ask 'prompt' /path/to/agent [args...]")?;
+        .ok_or("Usage: ask [--capture] 'prompt' /path/to/agent [args...]")?;
     let program = args
         .next()
         .ok_or("Expected an ACP executable after the prompt")?;
@@ -17,6 +21,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     launch.inherit_env = true;
     let client = Client::connect(launch, None).await?;
     let session = client.new_session(vec![]).await?.session_id;
+    if capture {
+        let result = client
+            .start_text_prompt(
+                session,
+                vec![prompt.into()],
+                TextMode::AfterLastTool,
+                128 * 1024,
+            )?
+            .finish()
+            .await?;
+        println!("{}", result.text);
+        eprintln!("Stop reason: {:?}", result.response.stop_reason);
+        client.shutdown().await?;
+        return Ok(());
+    }
     let mut updates = client.subscribe();
     let turn = client.start_prompt(session.clone(), vec![prompt.into()])?;
     let done = turn.finish();
