@@ -77,6 +77,8 @@ pub enum Error {
     Closed,
     #[error("agent operation timed out; connect a fresh client before retrying")]
     Timeout,
+    #[error("authentication method was not advertised for in-protocol authentication")]
+    UnsupportedAuthMethod,
     #[error("another prompt is already in progress")]
     Busy,
     #[error("text capture limit must be between 1 byte and 4 MiB")]
@@ -293,6 +295,33 @@ impl Client {
                 Err(Error::Timeout)
             }
         }
+    }
+
+    /// Explicitly ask the agent to use an in-protocol authentication method
+    /// advertised by `initialized()`. The caller chooses the method and
+    /// obtains user consent first. Terminal login stays outside this client.
+    pub async fn authenticate(
+        &mut self,
+        method_id: AuthMethodId,
+    ) -> Result<AuthenticateResponse, Error> {
+        self.available()?;
+        if self.coordinator.turn.lock().unwrap().is_some() {
+            return Err(Error::Busy);
+        }
+        if !self
+            .init
+            .auth_methods
+            .iter()
+            .any(|method| matches!(method, AuthMethod::Agent(agent) if agent.id == method_id))
+        {
+            return Err(Error::UnsupportedAuthMethod);
+        }
+        self.bounded(
+            self.connection
+                .send_request(AuthenticateRequest::new(method_id))
+                .block_task(),
+        )
+        .await
     }
 
     pub async fn new_session(
