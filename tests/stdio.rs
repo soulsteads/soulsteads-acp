@@ -15,6 +15,7 @@ fn fixture(case: &str) {
     };
     let mut pending = Value::Null;
     let mut session = String::new();
+    let mut authenticated = false;
     for line in stdin.lock().lines() {
         let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let response = |result| json!({"jsonrpc":"2.0","id":v["id"],"result":result});
@@ -28,11 +29,31 @@ fn fixture(case: &str) {
                     continue;
                 }
                 let protocol = if case == "wrong-version" { 2 } else { 1 };
-                send(response(
-                    json!({"protocolVersion":protocol,"agentCapabilities":{"loadSession":true}}),
-                ));
+                let mut result =
+                    json!({"protocolVersion":protocol,"agentCapabilities":{"loadSession":true}});
+                if case == "auth" {
+                    result["authMethods"] = json!([
+                        {"id":"fixture-login","name":"Fixture login"},
+                        {"id":"fixture-terminal","name":"Terminal login","type":"terminal"}
+                    ]);
+                }
+                send(response(result));
             }
-            Some("session/new") => send(response(json!({"sessionId":"fixture"}))),
+            Some("authenticate") => {
+                assert_eq!(case, "auth");
+                assert_eq!(v["params"]["methodId"], "fixture-login");
+                authenticated = true;
+                send(response(json!({})));
+            }
+            Some("session/new") => {
+                if case == "auth" && !authenticated {
+                    send(json!({"jsonrpc":"2.0","id":v["id"],"error":{
+                        "code":-32000,"message":"Authentication required"
+                    }}));
+                } else {
+                    send(response(json!({"sessionId":"fixture"})));
+                }
+            }
             Some("session/load" | "session/resume") => {
                 assert_eq!(v["params"]["sessionId"], "fixture");
                 send(response(json!({})));
@@ -255,6 +276,26 @@ async fn main() {
     );
     assert!(!client.cancel(&session).unwrap());
     client.shutdown().await.unwrap();
+
+    let mut auth = Client::connect(launch("auth"), None).await.unwrap();
+    assert!(matches!(
+        auth.new_session(vec![]).await,
+        Err(Error::Protocol(_))
+    ));
+    for id in ["unadvertised", "fixture-terminal"] {
+        assert!(matches!(
+            auth.authenticate(AuthMethodId::new(id)).await,
+            Err(Error::UnsupportedAuthMethod)
+        ));
+    }
+    auth.authenticate(AuthMethodId::new("fixture-login"))
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.new_session(vec![]).await.unwrap().session_id,
+        SessionId::new("fixture")
+    );
+    auth.shutdown().await.unwrap();
 
     let controls = Client::connect(launch("turn"), None).await.unwrap();
     let page = controls.list_sessions(None).await.unwrap();
