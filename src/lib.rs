@@ -342,6 +342,58 @@ impl Client {
         .await
     }
 
+    /// List a page of sessions for this client's working directory. Supply a
+    /// previous response's opaque `next_cursor` to continue. The agent must
+    /// support `sessionCapabilities.list`; this does not discover sessions locally.
+    pub async fn list_sessions(
+        &self,
+        cursor: Option<String>,
+    ) -> Result<ListSessionsResponse, Error> {
+        self.available()?;
+        self.bounded(
+            self.connection
+                .send_request(
+                    ListSessionsRequest::new()
+                        .cwd(self.cwd.clone())
+                        .cursor(cursor),
+                )
+                .block_task(),
+        )
+        .await
+    }
+
+    /// Select a mode advertised for this session. Await this before prompting.
+    pub async fn set_session_mode(
+        &self,
+        session: SessionId,
+        mode: SessionModeId,
+    ) -> Result<SetSessionModeResponse, Error> {
+        self.available()?;
+        self.bounded(
+            self.connection
+                .send_request(SetSessionModeRequest::new(session, mode))
+                .block_task(),
+        )
+        .await
+    }
+
+    /// Set an agent-advertised configuration value and return its refreshed
+    /// options. Await this before prompting; support and validation are agent-owned.
+    pub async fn set_session_config_option(
+        &self,
+        session: SessionId,
+        option: SessionConfigId,
+        value: impl Into<SessionConfigOptionValue>,
+    ) -> Result<SetSessionConfigOptionResponse, Error> {
+        self.available()?;
+        self.bounded(
+            self.connection
+                .send_request(SetSessionConfigOptionRequest::new(session, option, value))
+                .block_task(),
+        )
+        .await
+    }
+
     /// Start a single prompt. Dropping the returned handle doesn't abandon the
     /// in-flight request or allow another prompt to race it. Use `cancel`.
     pub fn start_prompt(

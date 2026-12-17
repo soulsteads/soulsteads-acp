@@ -44,6 +44,12 @@ Pass MCP server declarations when creating or attaching a session. Loading or
 resuming existing sessions depends on what the agent implements; an error
 doesn't silently create a new session.
 
+Session controls are optional agent capabilities. `list_sessions` requests one
+page for the configured working directory and accepts the previous page's
+`next_cursor`. `set_session_mode` and `set_session_config_option` take the IDs and
+values advertised by the agent; await the change before starting a prompt.
+Agents that do not support a control return their own protocol error.
+
 For one-shot jobs, see [bounded text capture for workflow hosts](docs/WORKFLOW-HOSTS.md).
 This path collects text independently of the live-update subscriber.
 

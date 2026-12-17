@@ -37,6 +37,47 @@ fn fixture(case: &str) {
                 assert_eq!(v["params"]["sessionId"], "fixture");
                 send(response(json!({})));
             }
+            Some("session/list") => {
+                assert_eq!(v["params"]["cwd"], json!(std::env::current_dir().unwrap()));
+                if v["params"].get("cursor").is_none() {
+                    send(response(json!({
+                        "sessions":[{"sessionId":"fixture","cwd":v["params"]["cwd"]}],
+                        "nextCursor":"next"
+                    })));
+                } else {
+                    assert_eq!(v["params"]["cursor"], "next");
+                    send(response(json!({"sessions":[]})));
+                }
+            }
+            Some("session/set_mode") => {
+                assert_eq!(v["params"]["sessionId"], "fixture");
+                if v["params"]["modeId"] == "reject" {
+                    send(json!({"jsonrpc":"2.0","id":v["id"], "error":{
+                        "code":-32601,"message":"Mode control unavailable"
+                    }}));
+                } else {
+                    assert_eq!(v["params"]["modeId"], "plan");
+                    send(response(json!({})));
+                }
+            }
+            Some("session/set_config_option") => {
+                assert_eq!(v["params"]["sessionId"], "fixture");
+                match v["params"]["configId"].as_str() {
+                    Some("model") => {
+                        assert_eq!(v["params"]["value"], "fixture-model");
+                        send(response(
+                            json!({"configOptions":[{"id":"model","name":"Model","type":"select",
+                            "currentValue":"fixture-model","options":[{"value":"fixture-model","name":"Fixture model"}]}]}),
+                        ));
+                    }
+                    Some("verbose") => {
+                        assert_eq!(v["params"]["type"], "boolean");
+                        assert_eq!(v["params"]["value"], true);
+                        send(response(json!({"configOptions":[]})));
+                    }
+                    other => panic!("unexpected fixture option {other:?}"),
+                }
+            }
             Some("session/prompt") => {
                 pending = v["id"].clone();
                 session = v["params"]["sessionId"].as_str().unwrap().to_owned();
@@ -214,6 +255,49 @@ async fn main() {
     );
     assert!(!client.cancel(&session).unwrap());
     client.shutdown().await.unwrap();
+
+    let controls = Client::connect(launch("turn"), None).await.unwrap();
+    let page = controls.list_sessions(None).await.unwrap();
+    assert_eq!(page.sessions[0].session_id, SessionId::new("fixture"));
+    assert_eq!(page.sessions[0].cwd, controls.working_directory());
+    assert_eq!(page.next_cursor.as_deref(), Some("next"));
+    assert!(
+        controls
+            .list_sessions(page.next_cursor)
+            .await
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+    let id = controls.new_session(vec![]).await.unwrap().session_id;
+    controls
+        .set_session_mode(id.clone(), SessionModeId::new("plan"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        controls
+            .set_session_mode(id.clone(), SessionModeId::new("reject"))
+            .await,
+        Err(Error::Protocol(_))
+    ));
+    let options = controls
+        .set_session_config_option(
+            id.clone(),
+            SessionConfigId::new("model"),
+            SessionConfigOptionValue::value_id(SessionConfigValueId::new("fixture-model")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(options.config_options[0].id, SessionConfigId::new("model"));
+    controls
+        .set_session_config_option(
+            id,
+            SessionConfigId::new("verbose"),
+            SessionConfigOptionValue::boolean(true),
+        )
+        .await
+        .unwrap();
+    controls.shutdown().await.unwrap();
 
     let client = Client::connect(launch("capture"), None).await.unwrap();
     let session = client.new_session(vec![]).await.unwrap().session_id;
