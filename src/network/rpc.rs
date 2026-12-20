@@ -15,9 +15,9 @@ use tokio::time::Instant;
 
 use super::{NetworkError, Result, WorkspaceAlias, config::Controls};
 
-const MAX_IDS: usize = 8192;
+pub(super) const MAX_IDS: usize = 8192;
 const MAX_PENDING: usize = 64;
-const MAX_APPROVALS: usize = 32;
+pub(super) const MAX_APPROVALS: usize = 32;
 const EARLY_UPDATE_BYTES: usize = 512 * 1024;
 const EARLY_UPDATE_COUNT: usize = 32;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,6 +70,22 @@ pub(super) enum Route {
         update: Option<Value>,
         reply: Value,
     },
+}
+
+impl Route {
+    pub(super) fn split(self) -> (Option<Value>, impl Iterator<Item = Value>) {
+        let (child, update, reply) = match self {
+            Self::Child(child) => (Some(child), None, None),
+            Self::Client(reply) => (None, None, Some(reply)),
+            Self::Ignore => (None, None, None),
+            Self::Control {
+                child,
+                update,
+                reply,
+            } => (child, update, Some(reply)),
+        };
+        (child, update.into_iter().chain(reply))
+    }
 }
 
 #[derive(Default)]
@@ -145,10 +161,13 @@ impl Session {
     }
 
     pub(super) fn client(&mut self, input: &str, workspace: &Path) -> Result<Route> {
-        let mut value = match parse(input) {
-            Ok(value) => value,
-            Err(_) => return Ok(Route::Client(error(&Value::Null, -32700, "Parse error"))),
-        };
+        match parse(input) {
+            Ok(value) => self.client_value(value, workspace),
+            Err(_) => Ok(Route::Client(error(&Value::Null, -32700, "Parse error"))),
+        }
+    }
+
+    pub(super) fn client_value(&mut self, mut value: Value, workspace: &Path) -> Result<Route> {
         let invalid = || Route::Client(error(&Value::Null, -32600, "Invalid Request"));
         if !object(&value) || value.get("id").is_some_and(|raw| id(raw).is_none()) {
             return Ok(invalid());
@@ -801,6 +820,18 @@ impl Session {
 
     pub(super) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    pub(super) fn session_id(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    pub(super) fn permission_pending(&self, response: &Value) -> bool {
+        id(&response["id"]).is_some_and(|id| {
+            self.approvals
+                .get(&id)
+                .is_some_and(|approval| approval.deadline > Instant::now())
+        })
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {

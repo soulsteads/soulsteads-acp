@@ -34,6 +34,8 @@ pub(super) struct ServeFile {
     #[serde(default)]
     pub(super) allow_approval: bool,
     #[serde(default)]
+    pub(super) streamable_http: bool,
+    #[serde(default)]
     pub(super) controls: Controls,
     pub(super) tls: Option<TlsFiles>,
 }
@@ -143,7 +145,11 @@ pub(super) fn token_hash(value: &[u8]) -> [u8; 32] {
     Sha256::digest(value).into()
 }
 
-pub(super) fn server_tls(tls: &TlsFiles, workspace: &Path) -> Result<Arc<ServerConfig>> {
+pub(super) fn server_tls(
+    tls: &TlsFiles,
+    workspace: &Path,
+    streamable_http: bool,
+) -> Result<Arc<ServerConfig>> {
     let chain = certificates(&tls.cert_file, Some(workspace))?;
     let key = bytes(&tls.key_file, MAX_PEM, true, Some(workspace))?;
     let key = rustls_pemfile::private_key(&mut BufReader::new(key.as_slice()))
@@ -157,11 +163,18 @@ pub(super) fn server_tls(tls: &TlsFiles, workspace: &Path) -> Result<Arc<ServerC
             .with_no_client_auth()
             .with_single_cert(chain, key)
             .map_err(|_| NetworkError::Configuration("invalid TLS certificate and key"))?;
+    if streamable_http {
+        config.alpn_protocols.push(b"h2".to_vec());
+    }
     config.alpn_protocols.push(b"http/1.1".to_vec());
     Ok(Arc::new(config))
 }
 
 pub(super) fn client_tls(ca_file: Option<&Path>) -> Result<Arc<ClientConfig>> {
+    tls_client(ca_file, b"http/1.1")
+}
+
+pub(super) fn tls_client(ca_file: Option<&Path>, alpn: &[u8]) -> Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     if let Some(path) = ca_file {
         for cert in certificates(path, None)? {
@@ -178,7 +191,7 @@ pub(super) fn client_tls(ca_file: Option<&Path>) -> Result<Arc<ClientConfig>> {
             .map_err(|_| NetworkError::Configuration("invalid TLS versions"))?
             .with_root_certificates(roots)
             .with_no_client_auth();
-    config.alpn_protocols.push(b"http/1.1".to_vec());
+    config.alpn_protocols.push(alpn.to_vec());
     Ok(Arc::new(config))
 }
 
@@ -197,7 +210,7 @@ fn certificates(
 }
 
 pub(super) fn endpoint(value: &str) -> Result<Url> {
-    let invalid = || NetworkError::Configuration("invalid ACP WebSocket endpoint");
+    let invalid = || NetworkError::Configuration("invalid ACP network endpoint");
     if value.len() > 2048 {
         return Err(invalid());
     }
@@ -213,7 +226,7 @@ pub(super) fn endpoint(value: &str) -> Result<Url> {
         return Err(invalid());
     }
     match (parsed.scheme(), parsed.host()) {
-        ("wss", _) => Ok(parsed),
+        ("wss" | "https", _) => Ok(parsed),
         ("ws", Some(Host::Ipv4(ip))) if ip.is_loopback() => Ok(parsed),
         ("ws", Some(Host::Ipv6(ip))) if ip.is_loopback() => Ok(parsed),
         _ => Err(invalid()),

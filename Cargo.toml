@@ -11,6 +11,7 @@ exclude = [".github/"]
 
 [features]
 network = [
+    "dep:bytes", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
     "dep:nix", "dep:rustls", "dep:rustls-pemfile", "dep:serde", "dep:sha2", "dep:subtle",
     "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:url", "dep:uuid",
     "dep:webpki-roots", "tokio/io-std", "tokio/net", "tokio/signal",
@@ -18,7 +19,11 @@ network = [
 
 [dependencies]
 agent-client-protocol = { version = "=3.3.0", features = ["stdio"] }
+bytes = { version = "1", optional = true }
 futures = "0.3"
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["client", "http2", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
