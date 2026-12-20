@@ -551,51 +551,49 @@ impl Drop for OwnedChild {
 // group containing only its unreaped leader can therefore return EPERM.
 #[cfg(target_os = "macos")]
 fn macos_group_has_only_exited_leader(group: Pid) -> bool {
-    use nix::libc;
+    use libproc::processes::{ProcFilter, pids_by_type};
 
-    let leader = group.as_raw();
-    if leader <= 1 {
+    let Some(pid) = rustix::process::Pid::from_raw(group.as_raw()) else {
+        return false;
+    };
+    let Ok(leader) = u32::try_from(group.as_raw()) else {
+        return false;
+    };
+    if leader <= 1 || !matches!(macos_child_exit(pid), Ok(Some(_))) {
         return false;
     }
 
-    // SAFETY: siginfo_t admits zero initialization and waitid writes at most
-    // one result. WNOWAIT retains the exact child's exit record and PID.
-    let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let observed = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            leader as libc::id_t,
-            &mut status,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if observed != 0
-        || status.si_signo != libc::SIGCHLD
-        || !matches!(
-            status.si_code,
-            libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
-        )
-        // SAFETY: The successful waitid result above identified a child exit.
-        || unsafe { status.si_pid() } != leader
-    {
-        return false;
-    }
+    // Darwin's group query sizes its buffer for the system process count
+    // plus slack. The locked enumeration includes live and zombie members.
+    macos_is_sole_member(
+        leader,
+        pids_by_type(ProcFilter::ByProgramGroup { pgrpid: leader }),
+    )
+}
 
-    // PROC_PGRP_ONLY from <sys/proc_info.h>. Darwin enumerates live and
-    // zombie members in the named group and returns a byte count. Two slots
-    // distinguish the sole leader from an extra member or a truncated list.
-    const PROC_PGRP_ONLY: u32 = 2;
-    let mut members: [libc::pid_t; 2] = [0; 2];
-    // SAFETY: The output buffer is writable for the exact byte size provided.
-    let bytes = unsafe {
-        libc::proc_listpids(
-            PROC_PGRP_ONLY,
-            leader as u32,
-            members.as_mut_ptr().cast(),
-            size_of_val(&members) as libc::c_int,
-        )
-    };
-    bytes == size_of::<libc::pid_t>() as libc::c_int && members[0] == leader
+#[cfg(target_os = "macos")]
+fn macos_child_exit(
+    pid: rustix::process::Pid,
+) -> rustix::io::Result<Option<rustix::process::WaitIdStatus>> {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+
+    // The Darwin P_PID selector observes the owned child; NOWAIT keeps
+    // its PID pinned until the group membership check and final reap.
+    waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .map(|status| {
+        status.filter(|status| {
+            status.raw_signo() == nix::libc::SIGCHLD
+                && (status.exited() || status.killed() || status.dumped())
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_is_sole_member(leader: u32, members: std::io::Result<Vec<u32>>) -> bool {
+    matches!(members, Ok(members) if members == [leader])
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -618,9 +616,20 @@ mod macos_cleanup_tests {
         time::timeout(CLEANUP, child.wait()).await.unwrap().unwrap()
     }
 
+    #[test]
+    fn darwin_cleanup_rejects_denied_or_ambiguous_membership() {
+        let leader = 123;
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!macos_is_sole_member(leader, Err(denied)));
+        assert!(!macos_is_sole_member(leader, Ok(vec![])));
+        assert!(!macos_is_sole_member(leader, Ok(vec![456])));
+        assert!(!macos_is_sole_member(leader, Ok(vec![123, 456])));
+        assert!(macos_is_sole_member(leader, Ok(vec![123])));
+    }
+
     #[tokio::test]
     async fn darwin_cleanup_requires_the_pinned_group_to_contain_only_the_exited_leader() {
-        use std::os::unix::process::ExitStatusExt;
+        use std::{io::Write, os::unix::process::ExitStatusExt};
 
         let leader = launch(0);
         let group = Pid::from_raw(i32::try_from(leader.id().unwrap()).unwrap());
@@ -635,20 +644,9 @@ mod macos_cleanup_tests {
         // must still make the production proof reject the group.
         time::timeout(CLEANUP, async {
             loop {
-                // SAFETY: This is an initialized buffer for one owned child.
-                let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                let code = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        group.as_raw() as libc::id_t,
-                        &mut status,
-                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                    )
-                };
-                assert_eq!(code, 0);
-                // SAFETY: waitid completed and the buffer is initialized.
-                if unsafe { status.si_pid() } == group.as_raw() {
-                    assert_eq!(status.si_code, libc::CLD_EXITED);
+                let pid = rustix::process::Pid::from_raw(group.as_raw()).unwrap();
+                if let Some(status) = macos_child_exit(pid).unwrap() {
+                    assert!(status.exited());
                     break;
                 }
                 time::sleep(Duration::from_millis(10)).await;
@@ -665,11 +663,15 @@ mod macos_cleanup_tests {
         // The owned leader remains pinned. Record the real OS result rather
         // than manufacture an EPERM on systems that treat the group as gone.
         let signal_result = killpg(group, Signal::SIGKILL);
+        writeln!(
+            std::io::stderr().lock(),
+            "Darwin exited-only owned ACP group signal: {signal_result:?}"
+        )
+        .unwrap();
         assert!(matches!(
             signal_result,
             Ok(()) | Err(Errno::EPERM) | Err(Errno::ESRCH)
         ));
-        eprintln!("Darwin exited-only owned ACP group signal: {signal_result:?}");
         process.kill_group().unwrap();
         assert!(process.group.is_none());
         assert!(reap(&mut process.child).await.success());
