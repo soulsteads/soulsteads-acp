@@ -1,4 +1,5 @@
 //! The process boundary admits only ACP v1 traffic for its own session.
+use super::commands::{self, Catalog};
 use super::json::{Value, parse};
 use serde_json::json;
 
@@ -44,11 +45,14 @@ enum Kind {
     Prompt,
     Mode,
     ConfigOption,
+    ModeCommand,
+    ModelCommand,
 }
 
 struct Pending {
     kind: Kind,
     deadline: Instant,
+    mode: Option<(String, u64)>,
 }
 
 struct Approval {
@@ -61,6 +65,11 @@ pub(super) enum Route {
     Client(Value),
     Child(Value),
     Ignore,
+    Control {
+        child: Option<Value>,
+        update: Option<Value>,
+        reply: Value,
+    },
 }
 
 #[derive(Default)]
@@ -73,6 +82,9 @@ pub(super) struct Session {
     approvals: HashMap<Id, Approval>,
     session: Option<String>,
     controls: SessionControls,
+    catalog: Option<Catalog>,
+    published_catalog: Option<Value>,
+    last_turn: Option<String>,
     cancelled: bool,
     early_bytes: usize,
     early: Vec<Value>,
@@ -83,6 +95,20 @@ struct SessionControls {
     modes: HashSet<String>,
     mode_active: bool,
     settings: HashMap<String, HashSet<String>>,
+    mode: Option<String>,
+    mode_generation: u64,
+    model: Option<(String, String)>,
+}
+
+enum Command {
+    Prompt,
+    Native(String),
+    Set {
+        method: &'static str,
+        params: Value,
+        kind: Kind,
+    },
+    Local(Route),
 }
 
 pub(super) fn error(id: &Value, code: i32, message: &'static str) -> Value {
@@ -111,6 +137,13 @@ fn empty(value: Option<&Value>) -> bool {
 }
 
 impl Session {
+    pub(super) fn new(normalized_commands: bool) -> Self {
+        Self {
+            catalog: normalized_commands.then(Catalog::default),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn client(&mut self, input: &str, workspace: &Path) -> Result<Route> {
         let mut value = match parse(input) {
             Ok(value) => value,
@@ -142,7 +175,12 @@ impl Session {
             }
         }
         let prompt_active = self.pending(Kind::Prompt);
-        let control_active = self.pending(Kind::Mode) || self.pending(Kind::ConfigOption);
+        let control_active = self.pending.values().any(|pending| {
+            matches!(
+                pending.kind,
+                Kind::Mode | Kind::ConfigOption | Kind::ModeCommand | Kind::ModelCommand
+            )
+        });
         if method == "session/cancel" && request_id.is_none() {
             if prompt_active && !self.cancelled && self.matches_session(&value) {
                 self.cancelled = true;
@@ -184,9 +222,7 @@ impl Session {
                 value["params"] = wire!({"cwd":workspace,"mcpServers":[]});
                 Kind::New
             }
-            "session/prompt"
-                if self.matches_session(&value) && !prompt_active && !control_active =>
-            {
+            "session/prompt" if self.matches_session(&value) => {
                 let Some(content) = value["params"]["prompt"].as_array() else {
                     return reject(-32602, "Prompt content must be an array");
                 };
@@ -197,6 +233,50 @@ impl Session {
                         -32602,
                         "Prompt content was not negotiated for this connection",
                     );
+                }
+                let command = match self.catalog {
+                    Some(_) => match commands::input(content) {
+                        commands::Input::Ordinary => Command::Prompt,
+                        commands::Input::Invalid => {
+                            return reject(
+                                -32602,
+                                "Use one text block and one line for a slash command",
+                            );
+                        }
+                        commands::Input::Command { name, argument } => self.command(
+                            name,
+                            argument,
+                            &value["id"],
+                            prompt_active,
+                            control_active,
+                        ),
+                    },
+                    None => Command::Prompt,
+                };
+                match command {
+                    Command::Local(route) => return Ok(route),
+                    Command::Set {
+                        method,
+                        params,
+                        kind,
+                    } => {
+                        value["method"] = wire!(method);
+                        value["params"] = params;
+                        self.track(request_id, kind, &value);
+                        return Ok(Route::Child(value));
+                    }
+                    Command::Prompt if prompt_active || control_active => {
+                        return reject(-32602, "Session operation unavailable");
+                    }
+                    Command::Native(name) => {
+                        value["params"] = wire!({"sessionId":self.session,"prompt":[
+                            {"type":"text","text":format!("/{name}")}
+                        ]});
+                        self.cancelled = false;
+                        self.track(request_id, Kind::Prompt, &value);
+                        return Ok(Route::Child(value));
+                    }
+                    Command::Prompt => {}
                 }
                 let content = content.clone();
                 value["params"] = wire!({"sessionId":self.session});
@@ -244,6 +324,11 @@ impl Session {
             }
             _ => return reject(-32601, "Method unavailable for this profile"),
         };
+        self.track(request_id, kind, &value);
+        Ok(Route::Child(value))
+    }
+
+    fn track(&mut self, request_id: Id, kind: Kind, value: &Value) {
         let timeout = if kind == Kind::Prompt {
             PROMPT_TIMEOUT
         } else {
@@ -254,9 +339,157 @@ impl Session {
             Pending {
                 kind,
                 deadline: Instant::now() + timeout,
+                mode: value["params"]["modeId"]
+                    .as_str()
+                    .filter(|_| matches!(kind, Kind::Mode | Kind::ModeCommand))
+                    .map(|mode| (mode.to_owned(), self.controls.mode_generation)),
             },
         );
-        Ok(Route::Child(value))
+    }
+
+    fn command(
+        &mut self,
+        name: &str,
+        argument: &str,
+        id: &Value,
+        prompt_active: bool,
+        control_active: bool,
+    ) -> Command {
+        let rejected = |message| Command::Local(Route::Client(error(id, -32602, message)));
+        let busy = prompt_active || control_active;
+        let catalog = self
+            .catalog
+            .as_ref()
+            .expect("normalized command is enabled");
+        let entries = catalog.entries(self.controls.model.is_some(), self.controls.mode_active);
+        if !entries.contains_key(name) {
+            return rejected("Slash command unavailable in this session");
+        }
+        if !argument.is_empty() && !matches!(name, "model" | "mode") {
+            return rejected("This slash command does not accept arguments");
+        }
+        let text = match name {
+            "help" => entries
+                .into_iter()
+                .map(|(name, description)| format!("/{name} — {description}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "status" => {
+                let activity = if prompt_active && self.cancelled {
+                    "Cancellation requested"
+                } else if prompt_active {
+                    "Native turn in progress"
+                } else if control_active {
+                    "Native control request in progress"
+                } else {
+                    "No ACP work is in progress"
+                };
+                match &self.last_turn {
+                    Some(last) => format!("{activity}. Last native turn: {last}."),
+                    None => format!("{activity}. No native turn result has been observed."),
+                }
+            }
+            "cancel" => {
+                let child = if prompt_active && !self.cancelled {
+                    self.cancelled = true;
+                    Some(self.cancellation())
+                } else {
+                    None
+                };
+                let text = if prompt_active {
+                    "Cancellation requested; wait for the native turn result."
+                } else {
+                    "No active native turn to cancel."
+                };
+                return Command::Local(self.local_result(id, text, !busy, child));
+            }
+            "model" => {
+                let (config_id, current) = self.controls.model.as_ref().expect("model is visible");
+                let offered = &self.controls.settings[config_id];
+                if argument.is_empty() {
+                    format!("Current model: {current}. Available: {}.", list(offered))
+                } else if !busy && offered.contains(argument) {
+                    return Command::Set {
+                        method: "session/set_config_option",
+                        params: wire!({"sessionId":self.session,"configId":config_id,"value":argument}),
+                        kind: Kind::ModelCommand,
+                    };
+                } else {
+                    return rejected("Model selection is unavailable, not offered, or busy");
+                }
+            }
+            "mode" => {
+                let mode = self.controls.mode.as_deref().expect("mode is visible");
+                if argument.is_empty() {
+                    format!(
+                        "Current mode: {mode}. Available: {}.",
+                        list(&self.controls.modes)
+                    )
+                } else if !busy && self.controls.modes.contains(argument) {
+                    return Command::Set {
+                        method: "session/set_mode",
+                        params: wire!({"sessionId":self.session,"modeId":argument}),
+                        kind: Kind::ModeCommand,
+                    };
+                } else {
+                    return rejected("Mode selection is unavailable, not offered, or busy");
+                }
+            }
+            _ if catalog.native_offered(name) && !busy => return Command::Native(name.to_owned()),
+            _ => return rejected("Native slash command is unavailable while busy"),
+        };
+        Command::Local(self.local_result(id, &text, !busy, None))
+    }
+
+    fn local_result(&self, id: &Value, text: &str, stream: bool, child: Option<Value>) -> Route {
+        let update = stream.then(|| {
+            self.command_update(wire!({
+                "sessionUpdate":"agent_message_chunk",
+                "content":{"type":"text","text":text}
+            }))
+        });
+        let mut reply = wire!({
+            "jsonrpc":"2.0",
+            "result":{"stopReason":"end_turn","_meta":{"soulsteads-acp/control":{"message":text}}}
+        });
+        reply["id"] = id.clone();
+        Route::Control {
+            child,
+            update,
+            reply,
+        }
+    }
+
+    fn command_update(&self, update: Value) -> Value {
+        let mut notification =
+            wire!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":self.session}});
+        notification["params"]["update"] = update;
+        notification
+    }
+
+    fn cancellation(&self) -> Value {
+        wire!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}})
+    }
+
+    fn catalog_update(&mut self) -> Option<Route> {
+        self.session.as_ref()?;
+        let entries = self
+            .catalog
+            .as_ref()?
+            .entries(self.controls.model.is_some(), self.controls.mode_active);
+        let available = wire!(
+            entries
+                .iter()
+                .map(|(name, description)| json!({"name":name,"description":description}))
+                .collect::<Vec<_>>()
+        );
+        if self.published_catalog.as_ref() == Some(&available) {
+            return None;
+        }
+        self.published_catalog = Some(available.clone());
+        let mut update = wire!({"sessionUpdate":"available_commands_update"});
+        update["availableCommands"] = available;
+        Some(Route::Client(self.command_update(update)))
     }
 
     pub(super) fn child(
@@ -294,7 +527,7 @@ impl Session {
                 return Err(NetworkError::Protocol);
             }
             if self.matches_session(&value) {
-                return Ok(self.accept_update(value, controls).into_iter().collect());
+                return Ok(self.accept_update(value, controls));
             }
             if self.session.is_none() && self.pending(Kind::New) {
                 if self.early.len() >= EARLY_UPDATE_COUNT {
@@ -312,9 +545,10 @@ impl Session {
             return Err(NetworkError::Protocol);
         }
         let key = id(&value["id"]).ok_or(NetworkError::Protocol)?;
-        let Some(Pending { kind, .. }) = self.pending.remove(&key) else {
+        let Some(Pending { kind, mode, .. }) = self.pending.remove(&key) else {
             return Err(NetworkError::Protocol);
         };
+        let mut mapped_success = false;
         match kind {
             Kind::Initialize if value.get("result").is_some() => {
                 if value["result"]["protocolVersion"] != 1 {
@@ -376,22 +610,80 @@ impl Session {
                 outgoing.extend(
                     early
                         .into_iter()
-                        .filter_map(|update| self.accept_update(update, controls)),
+                        .flat_map(|update| self.accept_update(update, controls)),
                 );
+                outgoing.extend(self.catalog_update());
                 return Ok(outgoing);
             }
-            Kind::Prompt => self.approvals.clear(),
-            Kind::ConfigOption => {
+            Kind::Prompt => {
+                self.approvals.clear();
+                self.last_turn = Some(
+                    match value["result"]["stopReason"].as_str() {
+                        Some("end_turn") => "end_turn",
+                        Some("cancelled") => "cancelled",
+                        Some("max_tokens") => "max_tokens",
+                        Some("max_turn_requests") => "max_turn_requests",
+                        Some("refusal") => "refusal",
+                        _ => "no recognized completion returned",
+                    }
+                    .to_owned(),
+                );
+            }
+            Kind::ConfigOption | Kind::ModelCommand => {
                 if let Some(result) = value.get_mut("result") {
-                    if !result.is_object() {
+                    if result["configOptions"].as_array().is_none() {
                         return Err(NetworkError::Protocol);
                     }
                     self.controls.project_settings(result, controls, true);
+                    mapped_success = kind == Kind::ModelCommand;
+                }
+            }
+            Kind::Mode | Kind::ModeCommand => {
+                if let Some(result) = value.get("result") {
+                    // ACP SetSessionModeResponse permits a null default.
+                    // Configuration option responses require a snapshot.
+                    if !matches!(result, Value::Null) && !result.is_object() {
+                        return Err(NetworkError::Protocol);
+                    }
+                    if let Some((mode, generation)) = mode
+                        && self.controls.mode_generation == generation
+                    {
+                        self.controls.mode = Some(mode);
+                    }
+                    mapped_success = kind == Kind::ModeCommand;
                 }
             }
             _ => {}
         }
-        Ok(vec![Route::Client(value)])
+        let route = match kind {
+            Kind::ModelCommand | Kind::ModeCommand if mapped_success => {
+                let text = match kind {
+                    Kind::ModelCommand => self
+                        .controls
+                        .model
+                        .as_ref()
+                        .map(|(_, model)| format!("Current model: {model}.")),
+                    Kind::ModeCommand => self
+                        .controls
+                        .mode
+                        .as_ref()
+                        .map(|mode| format!("Current mode: {mode}.")),
+                    _ => unreachable!(),
+                };
+                self.local_result(
+                    &value["id"],
+                    text.as_deref().unwrap_or(
+                        "Native request returned successfully; current value unavailable.",
+                    ),
+                    true,
+                    None,
+                )
+            }
+            _ => Route::Client(value),
+        };
+        let mut outgoing = vec![route];
+        outgoing.extend(self.catalog_update());
+        Ok(outgoing)
     }
 
     fn child_request(
@@ -473,20 +765,34 @@ impl Session {
             .is_some_and(|session| value["params"]["sessionId"] == session)
     }
 
-    fn accept_update(&mut self, mut value: Value, controls: &Controls) -> Option<Route> {
-        let update = value.pointer_mut("/params/update")?;
+    fn accept_update(&mut self, mut value: Value, controls: &Controls) -> Vec<Route> {
+        let Some(update) = value.pointer_mut("/params/update") else {
+            return Vec::new();
+        };
         match update["sessionUpdate"].as_str() {
             Some("config_option_update") => self.controls.project_settings(update, controls, true),
             Some("current_mode_update") => {
-                self.controls.mode_active = option_id(&update["currentModeId"])
-                    .is_some_and(|mode| self.controls.modes.contains(mode));
+                self.controls.mode = option_id(&update["currentModeId"])
+                    .filter(|mode| self.controls.modes.contains(*mode))
+                    .map(str::to_owned);
+                self.controls.mode_active = self.controls.mode.is_some();
+                self.controls.mode_generation += 1;
                 if !self.controls.mode_active {
-                    return None;
+                    return self.catalog_update().into_iter().collect();
                 }
+            }
+            Some("available_commands_update") if self.catalog.is_some() => {
+                self.catalog
+                    .as_mut()
+                    .expect("command catalog enabled")
+                    .replace_native(update, controls);
+                return self.catalog_update().into_iter().collect();
             }
             _ => {}
         }
-        Some(Route::Client(value))
+        let mut routes = vec![Route::Client(value)];
+        routes.extend(self.catalog_update());
+        routes
     }
 
     fn pending(&self, kind: Kind) -> bool {
@@ -552,6 +858,7 @@ impl SessionControls {
         if retained {
             self.modes = published;
             self.mode_active = true;
+            self.mode = state["currentModeId"].as_str().map(str::to_owned);
         } else if let Some(object) = result.as_object_mut() {
             object.remove("modes");
         }
@@ -559,6 +866,7 @@ impl SessionControls {
 
     fn project_settings(&mut self, value: &mut Value, controls: &Controls, required: bool) {
         self.settings.clear();
+        self.model = None;
         let Some(object) = value.as_object_mut() else {
             return;
         };
@@ -567,6 +875,7 @@ impl SessionControls {
         }
         let mut filtered = Vec::new();
         let mut seen = HashSet::new();
+        let mut models = Vec::new();
         if let Some(settings) = object.get("configOptions").and_then(Value::as_array) {
             for mut item in settings.iter().cloned() {
                 let Some(id) = option_id(&item["id"]).map(str::to_owned) else {
@@ -576,16 +885,37 @@ impl SessionControls {
                     // Ambiguous snapshots cannot grant any control authority.
                     self.settings.clear();
                     filtered.clear();
+                    models.clear();
                     break;
                 }
                 if let Some(choices) = project_select(&mut item, controls, &id) {
+                    if item["category"] == "model"
+                        || (item.get("category").is_none() && id == "model")
+                    {
+                        models.push((
+                            id.clone(),
+                            item["currentValue"]
+                                .as_str()
+                                .expect("validated select current")
+                                .to_owned(),
+                        ));
+                    }
                     self.settings.insert(id, choices);
                     filtered.push(item);
                 }
             }
         }
+        if models.len() == 1 {
+            self.model = models.pop();
+        }
         object.insert("configOptions".to_owned(), Value::Array(filtered));
     }
+}
+
+fn list(options: &HashSet<String>) -> String {
+    let mut sorted: Vec<_> = options.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.join(", ")
 }
 
 fn project_select(item: &mut Value, controls: &Controls, id: &str) -> Option<HashSet<String>> {
@@ -697,6 +1027,193 @@ mod tests {
     }
 
     #[test]
+    fn normalized_catalog_and_commands_reuse_the_scoped_native_session() {
+        let mut session = Session::new(true);
+        let policy = Controls {
+            normalized_commands: true,
+            native_commands: vec!["compact".to_owned()],
+            modes: vec!["plan".to_owned(), "build".to_owned()],
+            config_options: [("model".to_owned(), vec!["m1".to_owned(), "m2".to_owned()])].into(),
+        };
+        let child_reply = |id, result| json!({"jsonrpc":"2.0","id":id,"result":result});
+        let update = |sid, update| {
+            json!({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":sid,"update":update
+            }})
+        };
+        let prompt = |session: &mut Session, id, text| {
+            send(
+                session,
+                id,
+                "session/prompt",
+                json!({
+                    "sessionId":"session","prompt":[{"type":"text","text":text}]
+                }),
+            )
+        };
+        let offered = |commands| json!({"sessionUpdate":"available_commands_update","availableCommands":commands});
+        send(&mut session, 1, "initialize", json!({"protocolVersion":1}));
+        receive(
+            &mut session,
+            &policy,
+            child_reply(1, json!({"protocolVersion":1})),
+        );
+        send(&mut session, 2, "session/new", json!({"cwd":"/workspace"}));
+        let new = receive(
+            &mut session,
+            &policy,
+            child_reply(
+                2,
+                json!({
+                    "sessionId":"session",
+                    "modes":{"currentModeId":"plan","availableModes":[
+                        {"id":"plan","name":"Plan"},{"id":"build","name":"Build"}
+                    ]},
+                    "configOptions":[{"id":"model","name":"Model","category":"model","type":"select",
+                        "currentValue":"m1","options":[{"value":"m1","name":"First"},{"value":"m2","name":"Second"}]}]
+                }),
+            ),
+        );
+        assert!(
+            matches!(&new[..], [Route::Client(_), Route::Client(catalog)]
+            if catalog.to_string().contains("available_commands_update") && !catalog.to_string().contains("compact"))
+        );
+        let native = receive(
+            &mut session,
+            &policy,
+            update(
+                "session",
+                offered(json!([
+                    {"name":"compact","description":"Native compaction"},
+                    {"name":"help","description":"Native conflict"},
+                    {"name":"retry","description":"Unverified retry"}
+                ])),
+            ),
+        );
+        assert!(matches!(&native[..], [Route::Client(catalog)]
+            if catalog.to_string().contains("Native compaction") && !catalog.to_string().contains("Native conflict")));
+        assert!(
+            matches!(prompt(&mut session, 3, "/help"), Route::Control { update: Some(update), .. }
+            if update.to_string().contains("/compact"))
+        );
+        for (id, text) in [
+            (4, "/retry"),
+            (5, "/unknown"),
+            (6, "/compact help"),
+            (7, "/cancel!"),
+        ] {
+            assert!(
+                matches!(prompt(&mut session, id, text), Route::Client(error)
+                if error["error"]["code"] == -32602)
+            );
+        }
+        assert!(matches!(send(&mut session, 17, "session/prompt", json!({
+            "sessionId":"session","prompt":[{"type":"text","text":"ordinary"},{"type":"text","text":"/retry"}]
+        })), Route::Client(error) if error["error"]["code"] == -32602));
+        assert!(
+            matches!(prompt(&mut session, 8, "/model m2"), Route::Child(request)
+            if request["method"] == "session/set_config_option" && request["params"]["value"] == "m2")
+        );
+        let applied = receive(
+            &mut session,
+            &policy,
+            child_reply(
+                8,
+                json!({
+                    "configOptions":[{"id":"model","name":"Model","category":"model","type":"select",
+                        "currentValue":"m2","options":[{"value":"m1","name":"First"},{"value":"m2","name":"Second"}]}]
+                }),
+            ),
+        );
+        assert!(matches!(&applied[..], [Route::Control { reply, .. }]
+            if reply["id"] == 8 && reply.to_string().contains("Current model: m2")));
+        assert!(
+            matches!(prompt(&mut session, 9, "/mode build"), Route::Child(request)
+            if request["method"] == "session/set_mode" && request["params"]["modeId"] == "build")
+        );
+        let mode_change = receive(
+            &mut session,
+            &policy,
+            child_reply(9, serde_json::Value::Null),
+        );
+        assert!(matches!(&mode_change[..], [Route::Control {reply, ..}]
+            if reply["result"]["stopReason"] == "end_turn"
+                && reply.to_string().contains("Current mode: build")));
+        assert!(
+            matches!(prompt(&mut session, 10, "/mode"), Route::Control { reply, .. }
+            if reply.to_string().contains("Current mode: build"))
+        );
+        assert!(
+            matches!(prompt(&mut session, 11, " /compact  "), Route::Child(request)
+            if request["params"]["prompt"].as_array().unwrap()[0]["text"] == "/compact")
+        );
+        assert!(
+            matches!(prompt(&mut session, 12, "/cancel"), Route::Control { child: Some(request), update: None, .. }
+            if request["method"] == "session/cancel" && request["params"]["sessionId"] == "session")
+        );
+        assert!(matches!(
+            prompt(&mut session, 13, "/cancel"),
+            Route::Control {
+                child: None,
+                update: None,
+                ..
+            }
+        ));
+        receive(
+            &mut session,
+            &policy,
+            child_reply(11, json!({"stopReason":"cancelled"})),
+        );
+        assert!(
+            matches!(prompt(&mut session, 14, "/status"), Route::Control { reply, .. }
+            if reply.to_string().contains("Last native turn: cancelled"))
+        );
+        receive(&mut session, &policy, update("session", offered(json!([]))));
+        assert!(
+            matches!(prompt(&mut session, 15, "/compact"), Route::Client(error) if error["error"]["code"] == -32602)
+        );
+        assert!(
+            matches!(prompt(&mut session, 16, "Explain /retry"), Route::Child(request)
+            if request["params"]["prompt"].as_array().unwrap()[0]["text"] == "Explain /retry")
+        );
+        receive(
+            &mut session,
+            &policy,
+            child_reply(16, json!({"stopReason":"end_turn"})),
+        );
+        send(
+            &mut session,
+            19,
+            "session/set_mode",
+            json!({"sessionId":"session","modeId":"plan"}),
+        );
+        let plain = receive(
+            &mut session,
+            &policy,
+            child_reply(19, serde_json::Value::Null),
+        );
+        assert!(
+            matches!(&plain[..], [Route::Client(response)] if matches!(response["result"], Value::Null))
+        );
+        assert!(
+            matches!(prompt(&mut session, 20, "/mode"), Route::Control {reply, ..}
+            if reply.to_string().contains("Current mode: plan"))
+        );
+        assert!(matches!(
+            prompt(&mut session, 21, "/model m2"),
+            Route::Child(_)
+        ));
+        assert!(matches!(
+            session.child(
+                &child_reply(21, serde_json::Value::Null).to_string(),
+                false,
+                &policy
+            ),
+            Err(NetworkError::Protocol)
+        ));
+    }
+
+    #[test]
     fn session_choices_are_authoritative_and_images_require_negotiation() {
         let mut session = Session::default();
         let controls = Controls {
@@ -706,6 +1223,7 @@ mod tests {
                 vec!["low".into(), "mid".into(), "unknown".into()],
             )]
             .into(),
+            ..Controls::default()
         };
         assert!(matches!(
             send(&mut session, 1, "initialize", json!({"protocolVersion":1})),

@@ -74,6 +74,49 @@ request. A native current-mode notification can suspend mode changes if its
 value is outside the published catalogue. It cannot add a choice. Mode changes,
 configuration changes and prompts are serial within a connection.
 
+### Normalized session commands
+
+Enable the optional command interface with `"normalized_commands": true`
+inside `controls`. It uses the ordinary ACP per-session
+`available_commands_update` notification and a single text block in
+`session/prompt`. The wrapper updates the catalogue when the native settings
+or command list changes. Profiles without the option keep their existing ACP
+behavior.
+
+| Command | Behavior |
+| --- | --- |
+| `/help` | Lists the current session commands. |
+| `/status` | Reports observed ACP activity and the latest native turn result, if any. |
+| `/model` or `/model EXACT_ID` | Lists values or selects an offered model from the existing operator allowlist through `session/set_config_option`. |
+| `/mode` or `/mode EXACT_ID` | Lists values or selects an offered mode from the existing operator allowlist through `session/set_mode`. |
+| `/cancel` | Requests cancellation of this session's active turn. The original turn result is the confirmation. |
+
+Use lowercase exact names and a single line with ordinary ASCII spaces.
+Control characters, Unicode line or space separators, and invisible formatting
+inside a command are refused. For literal slash text, put it
+in prose or quote it, for example `Explain "/retry"`. Unknown bare commands
+and unsupported reserved commands are refused before inference. There are no
+implicit aliases. Normalized names take precedence over native names.
+
+An operator can add qualified native commands to
+`"native_commands": ["session"]` inside `controls`. Such an exact,
+argument-free command is forwarded only when the bound adapter currently
+advertises it without an input descriptor. Duplicate descriptors for a name
+make that command unavailable. For example, the Pi adapter implements `/session` with a native
+statistics request. Only enable commands whose behavior you have verified
+for your configured adapter and version. `/retry` stays unavailable through
+this interface until same-session recovery with native receipts is qualified.
+No command creates a new session or automatically repeats a lost request.
+
+Idle local command results have text updates and a normal ACP prompt result.
+For a client that supports concurrent requests, control responses during a
+turn carry the message in the prompt result's
+`_meta["soulsteads-acp/control"].message` field, keeping that text out of the
+running turn's stream. Most typed clients should use the ordinary
+`session/cancel` notification to interrupt their active prompt and wait
+for its terminal result. Existing typed config, mode and cancellation
+controls remain available where the adapter and profile permit them.
+
 Run the service as a dedicated user with access confined to the selected
 profile and workspace. A process group gives ordinary Unix descendant cleanup
 on disconnect, while full containment of a child that deliberately leaves its

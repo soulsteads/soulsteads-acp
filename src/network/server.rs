@@ -118,6 +118,7 @@ impl Policy {
             ));
         }
         let mut config: ServeFile = config::load(path)?;
+        config.controls.validate_commands()?;
         let workspace = config.workspace.canonicalize()?;
         let program = config.program.canonicalize()?;
         let config_path = path.canonicalize()?;
@@ -218,7 +219,7 @@ async fn accept(
         _ = stop.changed() => return Ok(()),
         result = time::timeout(STARTUP, handshake) => result.map_err(|_| NetworkError::Timeout)??,
     };
-    let mut session = Session::default();
+    let mut session = Session::new(policy.config.controls.normalized_commands);
     let startup = tokio::select! {
         _ = stop.changed() => None,
         result = time::timeout(STARTUP, initialize(&mut socket, &policy.config, &mut session)) => {
@@ -343,6 +344,7 @@ async fn initialize(
                 Route::Child(value) => return Ok(Some(value)),
                 Route::Client(value) => socket_write(socket, &value).await?,
                 Route::Ignore => {}
+                Route::Control { .. } => return Err(NetworkError::Protocol),
             },
             Message::Ping(_) => super::flush(socket).await?,
             Message::Close(_) => {
@@ -364,6 +366,19 @@ async fn dispatch(
         Route::Client(value) => socket_write(socket, &value).await,
         Route::Child(value) => transport_write(stdin, &value).await,
         Route::Ignore => Ok(()),
+        Route::Control {
+            child,
+            update,
+            reply,
+        } => {
+            if let Some(child) = child {
+                transport_write(stdin, &child).await?;
+            }
+            if let Some(update) = update {
+                socket_write(socket, &update).await?;
+            }
+            socket_write(socket, &reply).await
+        }
     }
 }
 

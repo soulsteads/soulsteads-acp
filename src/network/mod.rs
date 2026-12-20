@@ -1,6 +1,7 @@
 //! Optional ACP v1 WebSocket transport for trusted harnesses and native clients.
 
 mod client;
+mod commands;
 mod config;
 mod json;
 mod rpc;
