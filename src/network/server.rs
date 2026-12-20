@@ -527,6 +527,13 @@ impl OwnedChild {
         if let Some(group) = self.group {
             match killpg(group, Signal::SIGKILL) {
                 Ok(()) | Err(Errno::ESRCH) => self.group = None,
+                #[cfg(target_os = "macos")]
+                Err(Errno::EPERM)
+                    if self.child.id() == u32::try_from(group.as_raw()).ok()
+                        && macos_group_has_only_exited_leader(group) =>
+                {
+                    self.group = None;
+                }
                 Err(_) => return Err(NetworkError::ChildCleanup),
             }
         }
@@ -537,5 +544,135 @@ impl OwnedChild {
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         let _ = self.kill_group();
+    }
+}
+
+// Darwin excludes zombies from POSIX process-group signaling. An existing
+// group containing only its unreaped leader can therefore return EPERM.
+#[cfg(target_os = "macos")]
+fn macos_group_has_only_exited_leader(group: Pid) -> bool {
+    use nix::libc;
+
+    let leader = group.as_raw();
+    if leader <= 1 {
+        return false;
+    }
+
+    // SAFETY: siginfo_t admits zero initialization and waitid writes at most
+    // one result. WNOWAIT retains the exact child's exit record and PID.
+    let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let observed = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            leader as libc::id_t,
+            &mut status,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if observed != 0
+        || status.si_signo != libc::SIGCHLD
+        || !matches!(
+            status.si_code,
+            libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+        )
+        // SAFETY: The successful waitid result above identified a child exit.
+        || unsafe { status.si_pid() } != leader
+    {
+        return false;
+    }
+
+    // PROC_PGRP_ONLY from <sys/proc_info.h>. Darwin enumerates live and
+    // zombie members in the named group and returns a byte count. Two slots
+    // distinguish the sole leader from an extra member or a truncated list.
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut members: [libc::pid_t; 2] = [0; 2];
+    // SAFETY: The output buffer is writable for the exact byte size provided.
+    let bytes = unsafe {
+        libc::proc_listpids(
+            PROC_PGRP_ONLY,
+            leader as u32,
+            members.as_mut_ptr().cast(),
+            size_of_val(&members) as libc::c_int,
+        )
+    };
+    bytes == size_of::<libc::pid_t>() as libc::c_int && members[0] == leader
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_cleanup_tests {
+    use super::*;
+    use nix::libc;
+
+    fn launch(group: libc::pid_t) -> Child {
+        let mut command = Command::new("/bin/cat");
+        command
+            .process_group(group)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        command.spawn().unwrap()
+    }
+
+    async fn reap(child: &mut Child) -> std::process::ExitStatus {
+        time::timeout(CLEANUP, child.wait()).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn darwin_cleanup_requires_the_pinned_group_to_contain_only_the_exited_leader() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let leader = launch(0);
+        let group = Pid::from_raw(i32::try_from(leader.id().unwrap()).unwrap());
+        let mut member = launch(group.as_raw());
+        let mut process = OwnedChild {
+            child: leader,
+            group: Some(group),
+        };
+        assert!(!macos_group_has_only_exited_leader(group));
+        drop(process.child.stdin.take());
+        // Wait for an actual non-reaping exit witness. A live group member
+        // must still make the production proof reject the group.
+        time::timeout(CLEANUP, async {
+            loop {
+                // SAFETY: This is an initialized buffer for one owned child.
+                let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let code = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        group.as_raw() as libc::id_t,
+                        &mut status,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                assert_eq!(code, 0);
+                // SAFETY: waitid completed and the buffer is initialized.
+                if unsafe { status.si_pid() } == group.as_raw() {
+                    assert_eq!(status.si_code, libc::CLD_EXITED);
+                    break;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!macos_group_has_only_exited_leader(group));
+        assert!(member.try_wait().unwrap().is_none());
+        assert_eq!(killpg(group, Signal::SIGKILL), Ok(()));
+        assert_eq!(reap(&mut member).await.signal(), Some(libc::SIGKILL));
+        assert!(macos_group_has_only_exited_leader(group));
+
+        // The owned leader remains pinned. Record the real OS result rather
+        // than manufacture an EPERM on systems that treat the group as gone.
+        let signal_result = killpg(group, Signal::SIGKILL);
+        assert!(matches!(
+            signal_result,
+            Ok(()) | Err(Errno::EPERM) | Err(Errno::ESRCH)
+        ));
+        eprintln!("Darwin exited-only owned ACP group signal: {signal_result:?}");
+        process.kill_group().unwrap();
+        assert!(process.group.is_none());
+        assert!(reap(&mut process.child).await.success());
+        assert!(!macos_group_has_only_exited_leader(group));
     }
 }
