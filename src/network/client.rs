@@ -1,6 +1,6 @@
 use super::json::{Value, parse};
 use super::{
-    Endpoint, NetworkError, Result, config,
+    Endpoint, NetworkError, Result, config, http_client,
     rpc::{self, Route},
     socket_limits, socket_write, transport_io_error, transport_write,
 };
@@ -8,7 +8,7 @@ use crate::{Client, Error, Limits, Permissions, wire};
 use agent_client_protocol::Lines;
 use futures::{SinkExt, StreamExt};
 use std::{collections::HashSet, ops::Deref, path::PathBuf, time::Duration};
-use tokio::{net::TcpStream, time};
+use tokio::{io, net::TcpStream, task::JoinHandle, time};
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
@@ -23,7 +23,10 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// An authenticated ACP v1 client on a network connection. Its session methods
 /// use the same SDK and permissions handler as the local client.
-pub struct NetworkClient(Client);
+pub struct NetworkClient {
+    client: Client,
+    http: Option<JoinHandle<Result<()>>>,
+}
 
 impl NetworkClient {
     /// Dial the operator-selected endpoint and negotiate ACP v1. The working
@@ -36,6 +39,27 @@ impl NetworkClient {
     ) -> std::result::Result<Self, Error> {
         if !workspace.is_absolute() || endpoint.workspace_alias.is_some() {
             return Err(Error::InvalidLaunch);
+        }
+        if config::endpoint(&endpoint.endpoint).is_ok_and(|url| url.scheme() == "https") {
+            let http = http_client::Client::dial(&endpoint)
+                .await
+                .map_err(|_| Error::Network)?;
+            let (sdk, bridge) = io::duplex(64 * 1024);
+            let (sdk_input, sdk_output) = io::split(sdk);
+            let (bridge_input, bridge_output) = io::split(bridge);
+            let http = tokio::spawn(http.bridge(endpoint, bridge_input, bridge_output));
+            let client = Client::initialize(
+                wire::lines(sdk_input, sdk_output),
+                None,
+                workspace,
+                limits(),
+                permissions,
+            )
+            .await?;
+            return Ok(Self {
+                client,
+                http: Some(http),
+            });
         }
         let socket = dial(&endpoint).await.map_err(|_| Error::Network)?;
         let (outgoing, incoming) = socket.split();
@@ -71,22 +95,25 @@ impl NetworkClient {
             Lines::new(outgoing, Box::pin(incoming)),
             None,
             workspace,
-            Limits {
-                request: Duration::from_secs(15),
-                prompt: Duration::from_secs(600),
-                permission: Duration::from_secs(60),
-            },
+            limits(),
             permissions,
         )
         .await?;
-        Ok(Self(client))
+        Ok(Self { client, http: None })
     }
 
     /// End the transport connection and wait for the local driver to stop.
     /// A disconnected client cannot establish whether a remote effect occurred.
     pub async fn close(mut self) {
-        self.0.driver.abort();
-        let _ = (&mut self.0.driver).await;
+        self.client.driver.abort();
+        let _ = (&mut self.client.driver).await;
+        if let Some(mut http) = self.http.take()
+            && time::timeout(Duration::from_secs(12), &mut http)
+                .await
+                .is_err()
+        {
+            http.abort();
+        }
     }
 }
 
@@ -94,8 +121,26 @@ impl Deref for NetworkClient {
     type Target = Client;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.client
     }
+}
+
+fn limits() -> Limits {
+    Limits {
+        request: Duration::from_secs(15),
+        prompt: Duration::from_secs(600),
+        permission: Duration::from_secs(60),
+    }
+}
+
+pub(super) fn authorization(endpoint: &Endpoint) -> Result<HeaderValue> {
+    let token = config::token(&endpoint.token_file, None)?;
+    let mut authorization = b"Bearer ".to_vec();
+    authorization.extend_from_slice(&token);
+    let mut header =
+        HeaderValue::from_bytes(&authorization).map_err(|_| NetworkError::Handshake)?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 async fn dial(endpoint: &Endpoint) -> Result<Socket> {
@@ -104,13 +149,9 @@ async fn dial(endpoint: &Endpoint) -> Result<Socket> {
         .as_str()
         .into_client_request()
         .map_err(|_| NetworkError::Handshake)?;
-    let token = config::token(&endpoint.token_file, None)?;
-    let mut authorization = b"Bearer ".to_vec();
-    authorization.extend_from_slice(&token);
-    let mut header =
-        HeaderValue::from_bytes(&authorization).map_err(|_| NetworkError::Handshake)?;
-    header.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, header);
+    request
+        .headers_mut()
+        .insert(AUTHORIZATION, authorization(endpoint)?);
     let connector = if address.scheme() == "wss" {
         Some(Connector::Rustls(config::client_tls(
             endpoint.ca_file.as_deref(),
@@ -142,6 +183,12 @@ async fn dial(endpoint: &Endpoint) -> Result<Socket> {
 /// Bridge local ACP v1 stdio to the exact configured WebSocket endpoint.
 pub async fn bridge_stdio(endpoint: Endpoint) -> Result<()> {
     config::alias(endpoint.workspace_alias.as_ref())?;
+    if config::endpoint(&endpoint.endpoint)?.scheme() == "https" {
+        return http_client::Client::dial(&endpoint)
+            .await?
+            .bridge(endpoint, io::stdin(), io::stdout())
+            .await;
+    }
     let mut socket = dial(&endpoint).await?;
     let mut input = wire::incoming(tokio::io::stdin());
     let mut output = tokio::io::stdout();
@@ -203,7 +250,7 @@ pub async fn bridge_stdio(endpoint: Endpoint) -> Result<()> {
     }
 }
 
-fn parse_line(input: &str) -> Result<Value> {
+pub(super) fn parse_line(input: &str) -> Result<Value> {
     let value = parse(input).map_err(|_| NetworkError::Protocol)?;
     if value.is_object() && value["jsonrpc"] == "2.0" {
         Ok(value)

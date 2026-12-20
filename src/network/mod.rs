@@ -3,6 +3,8 @@
 mod client;
 mod commands;
 mod config;
+mod http;
+mod http_client;
 mod json;
 mod rpc;
 mod server;
@@ -21,6 +23,8 @@ pub enum NetworkError {
     Handshake,
     #[error("ACP network connection closed")]
     Closed,
+    #[error("ACP HTTPS event stream ended")]
+    EventStreamEnded,
     #[error("ACP network connection closed with an unanswered request; its outcome may be unknown")]
     Interrupted,
     #[error("ACP network operation exceeded its deadline")]

@@ -32,21 +32,22 @@ use uuid::Uuid;
 use super::{
     NetworkError, Result, config,
     config::ServeFile,
+    http as http_transport,
     rpc::{Route, Session},
     socket_limits, socket_write, transport_write,
 };
 use crate::wire;
 
 const CONNECTION_LIMIT: usize = 16;
-const STARTUP: Duration = Duration::from_secs(10);
-const IDLE: Duration = Duration::from_secs(15 * 60);
+pub(super) const STARTUP: Duration = Duration::from_secs(10);
+pub(super) const IDLE: Duration = Duration::from_secs(15 * 60);
 const CLEANUP: Duration = Duration::from_secs(3);
 // Native Harness budgets ten seconds to settle active runs after ACP EOF.
 const CHILD_EOF_GRACE: Duration = Duration::from_secs(12);
 
-struct Policy {
-    config: ServeFile,
-    token: [u8; 32],
+pub(super) struct Policy {
+    pub(super) config: ServeFile,
+    pub(super) token: [u8; 32],
     tls: Option<TlsAcceptor>,
 }
 
@@ -55,6 +56,10 @@ pub async fn serve(path: &Path) -> Result<()> {
     let policy = Arc::new(Policy::load(path)?);
     let listener = TcpListener::bind(policy.config.listen).await?;
     let (stop, _) = watch::channel(false);
+    let http = policy
+        .config
+        .streamable_http
+        .then(|| http_transport::Service::new(policy.clone(), stop.subscribe()));
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let (scheme, local) = (
@@ -82,9 +87,10 @@ pub async fn serve(path: &Path) -> Result<()> {
                 };
                 let policy = policy.clone();
                 let stop = stop.subscribe();
+                let http = http.clone();
                 connections.spawn(async move {
                     let _permit = permit;
-                    accept(stream, policy, stop).await
+                    accept(stream, policy, stop, http).await
                 });
             }
         }
@@ -93,6 +99,9 @@ pub async fn serve(path: &Path) -> Result<()> {
     stop.send_replace(true);
     while let Some(joined) = connections.join_next().await {
         report(joined, &mut cleanup_failed);
+    }
+    if let Some(http) = http {
+        http.shutdown().await?;
     }
     if cleanup_failed {
         return Err(NetworkError::ChildCleanup);
@@ -170,12 +179,17 @@ impl Policy {
         let tls = config
             .tls
             .as_ref()
-            .map(|paths| config::server_tls(paths, &config.workspace))
+            .map(|paths| config::server_tls(paths, &config.workspace, config.streamable_http))
             .transpose()?
             .map(TlsAcceptor::from);
         if tls.is_none() && !config.listen.ip().is_loopback() {
             return Err(NetworkError::Configuration(
                 "non-loopback ACP listeners require TLS",
+            ));
+        }
+        if tls.is_none() && config.streamable_http {
+            return Err(NetworkError::Configuration(
+                "Streamable HTTP requires TLS with HTTP/2",
             ));
         }
         Ok(Self { config, token, tls })
@@ -197,16 +211,26 @@ async fn accept(
     stream: TcpStream,
     policy: Arc<Policy>,
     mut stop: watch::Receiver<bool>,
+    http: Option<Arc<http_transport::Service>>,
 ) -> Result<()> {
-    let handshake = async {
-        let stream: Box<dyn WireStream> = match &policy.tls {
-            Some(tls) => Box::new(
-                tls.accept(stream)
-                    .await
-                    .map_err(|_| NetworkError::Handshake)?,
-            ),
-            None => Box::new(stream),
+    let stream: Box<dyn WireStream> = if let Some(tls) = &policy.tls {
+        let tls_stream = tokio::select! {
+            _ = stop.changed() => return Ok(()),
+            result = time::timeout(STARTUP, tls.accept(stream)) => result
+                .map_err(|_| NetworkError::Timeout)?
+                .map_err(|_| NetworkError::Handshake)?,
         };
+        if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+            return http
+                .ok_or(NetworkError::Handshake)?
+                .serve(tls_stream, stop)
+                .await;
+        }
+        Box::new(tls_stream)
+    } else {
+        Box::new(stream)
+    };
+    let handshake = async {
         accept_hdr_async_with_config(
             stream,
             |request: &Request, response| authorize(request, response, &policy.token),
@@ -325,7 +349,7 @@ async fn service_close(socket: &mut WebSocketStream<Box<dyn WireStream>>, code: 
     .await;
 }
 
-async fn wait_deadline(deadline: Option<time::Instant>) {
+pub(super) async fn wait_deadline(deadline: Option<time::Instant>) {
     if let Some(deadline) = deadline {
         time::sleep_until(deadline).await;
     } else {
@@ -362,24 +386,14 @@ async fn dispatch(
     stdin: &mut ChildStdin,
     message: Route,
 ) -> Result<()> {
-    match message {
-        Route::Client(value) => socket_write(socket, &value).await,
-        Route::Child(value) => transport_write(stdin, &value).await,
-        Route::Ignore => Ok(()),
-        Route::Control {
-            child,
-            update,
-            reply,
-        } => {
-            if let Some(child) = child {
-                transport_write(stdin, &child).await?;
-            }
-            if let Some(update) = update {
-                socket_write(socket, &update).await?;
-            }
-            socket_write(socket, &reply).await
-        }
+    let (child, updates) = message.split();
+    if let Some(value) = child {
+        transport_write(stdin, &value).await?;
     }
+    for value in updates {
+        socket_write(socket, &value).await?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::result_large_err)]
@@ -406,17 +420,7 @@ fn authorize(
     if headers.contains_key(header::ORIGIN) {
         return Err(reject(StatusCode::FORBIDDEN));
     }
-    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
-    let bearer = authorization.next().map(HeaderValue::as_bytes);
-    let valid = bearer.is_some_and(|header| {
-        let Some((scheme, token)) = header.split_at_checked(7) else {
-            return false;
-        };
-        scheme.eq_ignore_ascii_case(b"Bearer ")
-            && (32..=128).contains(&token.len())
-            && bool::from(token_hash.ct_eq(&config::token_hash(token)))
-    });
-    if !valid || authorization.next().is_some() {
+    if !bearer_valid(headers, token_hash) {
         let mut denied = reject(StatusCode::UNAUTHORIZED);
         denied
             .headers_mut()
@@ -431,19 +435,33 @@ fn authorize(
     Ok(response)
 }
 
+pub(super) fn bearer_valid(headers: &hyper::HeaderMap, token_hash: &[u8; 32]) -> bool {
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    let bearer = authorization.next().map(HeaderValue::as_bytes);
+    let valid = bearer.is_some_and(|header| {
+        let Some((scheme, token)) = header.split_at_checked(7) else {
+            return false;
+        };
+        scheme.eq_ignore_ascii_case(b"Bearer ")
+            && (32..=128).contains(&token.len())
+            && bool::from(token_hash.ct_eq(&config::token_hash(token)))
+    });
+    valid && authorization.next().is_none()
+}
+
 fn reject(status: StatusCode) -> ErrorResponse {
     let mut response = ErrorResponse::new(None);
     *response.status_mut() = status;
     response
 }
 
-struct OwnedChild {
-    child: Child,
+pub(super) struct OwnedChild {
+    pub(super) child: Child,
     group: Option<Pid>,
 }
 
 impl OwnedChild {
-    fn start(config: &ServeFile) -> Result<Self> {
+    pub(super) fn start(config: &ServeFile) -> Result<Self> {
         let mut command = Command::new(&config.program);
         command
             .args(&config.args)
@@ -466,7 +484,7 @@ impl OwnedChild {
         })
     }
 
-    async fn finish(mut self, drain: impl Future<Output = ()>) -> Result<()> {
+    pub(super) async fn finish(mut self, drain: impl Future<Output = ()>) -> Result<()> {
         // Keep the leader unreaped until its group is signalled, even when
         // the executable exited normally. This pins the owned group identity.
         let _ = time::timeout(CHILD_EOF_GRACE, async {

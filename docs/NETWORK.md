@@ -62,6 +62,40 @@ The wrapper checks the negotiated image capability before forwarding any image
 block. It supports text and negotiated inline images on this restricted ACP v1
 profile.
 
+### Serve Streamable HTTP on the same listener
+
+Set top-level `"streamable_http": true` in the server JSON with TLS configured.
+The HTTPS endpoint is `https://host:7413/acp` over negotiated HTTP/2. The
+existing `wss://host:7413/acp` remains available on the same TLS listener
+over HTTP/1.1. Both use the existing bearer and native child policy. This
+feature is off by default and requires TLS, including on loopback.
+
+The ACP Streamable HTTP transport proposal uses an initialize POST, one
+connection SSE stream, one session SSE stream and individual POSTs for
+requests and callbacks. Authenticated DELETE closes the connection. Opening
+a second stream for either scope is refused. Every operation checks the
+bearer, and POST is accepted only into a bounded, exact connection/session
+route. HTTP 202 acknowledges admission. ACP responses arrive on the owning
+SSE stream and match the outbound request ID by type and value. Initialize
+returns its result as JSON. Connection SSE carries replies to connection
+requests, including `session/new`. Session SSE carries replies to session
+requests and the attached session's `session/update` and
+`session/request_permission` frames. The shipped client checks the stream,
+attached session ID, and permission callback ID before forwarding ACP traffic.
+
+The listener supports the official Rust 5.9 callback shape, which omits the
+session header. Only the exact live, typed permission request in that
+authenticated connection can be answered this way. Any supplied session
+header must match. The session must have been created over this HTTP
+connection. HTTP and WebSocket connection IDs are distinct.
+
+Open the connection SSE stream within ten seconds of initialization. Closing
+either subscribed stream ends the attachment and settles its child. A short
+acknowledgement window lets clients issue their closing DELETE after dropping
+SSE. It cannot reopen a stream or dispatch work. There is no event replay,
+saved-session attachment, automatic recovery, or cross-connection transfer.
+Use a qualified HTTP/2 client with a CA that authenticates this listener.
+
 Remote mode and string configuration controls require a separate operator
 allowlist. For example, `"controls":{"modes":["plan"],"config_options":{"effort":["low"]}}`
 makes these exact native values available only when the harness offers them.
@@ -129,9 +163,18 @@ This lets a harness stop its own tools and finish writing its records. The
 wrapper then signals only the process group it created and waits for its direct
 child. For tools running separately, the harness or the operator's isolation
 must provide cleanup. An interrupted operation may already have taken effect.
-An orderly listener shutdown announces a WebSocket close. An idle stdio
-bridge exits cleanly. A remote close with unanswered requests makes the bridge
-exit with an error and yields no fabricated ACP terminal reply.
+An orderly remote WebSocket shutdown sends a closing frame, and an idle
+WSS bridge exits cleanly. When an HTTPS event stream ends remotely while
+idle, the bridge exits with `ACP HTTPS event stream ended`. SSE EOF alone
+cannot confirm an orderly remote shutdown. If one stream ends cleanly while
+a reply is outstanding on the other, the HTTPS client stops sending requests
+and briefly drains the remaining stream. It delivers a buffered reply when
+the remaining stream ends cleanly and all outstanding replies have arrived.
+The drain sends no permission decisions and cannot recover a lost reply.
+Closing the local stdin of an idle
+bridge closes WSS or completes the authenticated HTTPS DELETE for an
+initialized connection. A remote close with an unanswered request makes the
+bridge report an unknown outcome and emit no ACP terminal reply for it.
 Reconnect negotiates a fresh ACP connection. The current profile advertises
 neither loading nor resuming saved sessions. No prompt or permission is replayed.
 
@@ -153,6 +196,9 @@ only ACP JSON-RPC frames to stdout.
 
 A custom `ca_file` selects private trust roots. Omit it for public Web PKI.
 Both cases verify the TLS hostname or IP against the server certificate.
+An `https://` endpoint selects Streamable HTTP with required h2 ALPN for
+either the typed client or the `connect` bridge. An explicit `wss://` selects
+WebSocket. Neither scheme retries requests or falls back to the other.
 For a bridge whose caller and server use different fixed workspace paths, an
 explicit `"workspace_alias":{"local":"/bridge/work","remote":"/srv/workspaces/review"}`
 rewrites only that exact ACP cwd. It does not mount or copy files, rewrite
@@ -180,8 +226,8 @@ client.close().await;
 The typed client takes the exact remote workspace directly. Omit
 `workspace_alias` from its endpoint configuration. Subscribe before prompting
 to consume live `session/update` notifications, or use
-`start_text_prompt` for bounded text capture. The first network increment uses
-ACP v1 JSON-RPC over WebSocket. Streamable HTTP is a separate transport.
+`start_text_prompt` for bounded text capture. Both transports use ACP v1
+JSON-RPC and the same session policy.
 Request IDs may be signed 64-bit integers or strings of up to 256 UTF-8 bytes.
 Unsupported request IDs receive a JSON-RPC invalid-request error with a null ID
 and are not forwarded to the harness.
