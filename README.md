@@ -3,6 +3,8 @@
 Run a local coding agent from Rust over the Agent Client Protocol. Bring a
 trusted ACP executable (or a harness adapter) and your own authenticated model
 profile. No chat platform, Soulsteads service, or model runtime is required.
+Install the optional network feature to share a configured agent over
+authenticated WebSocket. See [network ACP](docs/NETWORK.md).
 
 ## Try it
 

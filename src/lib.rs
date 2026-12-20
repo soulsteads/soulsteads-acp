@@ -3,6 +3,10 @@
 #![forbid(unsafe_code)]
 
 mod capture;
+#[cfg(all(feature = "network", unix))]
+pub mod network;
+#[cfg(all(feature = "network", not(unix)))]
+compile_error!("The optional network feature currently requires Unix");
 mod wire;
 pub use capture::TextMode;
 
@@ -77,6 +81,9 @@ pub enum Error {
     Closed,
     #[error("agent operation timed out; connect a fresh client before retrying")]
     Timeout,
+    #[cfg(feature = "network")]
+    #[error("ACP network connection failed")]
+    Network,
     #[error("authentication method was not advertised for in-protocol authentication")]
     UnsupportedAuthMethod,
     #[error("another prompt is already in progress")]
@@ -123,7 +130,7 @@ impl Permissions {
 pub struct Client {
     connection: ConnectionTo<Agent>,
     driver: JoinHandle<()>,
-    child: Child,
+    child: Option<Child>,
     cwd: PathBuf,
     init: InitializeResponse,
     updates: broadcast::Sender<Update>,
@@ -144,19 +151,30 @@ struct Coordinator {
     unusable: AtomicBool,
 }
 
+struct Limits {
+    request: Duration,
+    prompt: Duration,
+    permission: Duration,
+}
+
+impl Limits {
+    fn valid(&self) -> bool {
+        [self.request, self.prompt, self.permission]
+            .iter()
+            .all(|limit| !limit.is_zero())
+    }
+}
+
 impl Client {
     /// Negotiate ACP v1. You can use the same configuration for any compatible
     /// executable, including an adapter for a harness without native ACP.
     pub async fn connect(options: Launch, permissions: Option<Permissions>) -> Result<Self, Error> {
-        if !options.cwd.is_absolute()
-            || [
-                options.request_timeout,
-                options.prompt_timeout,
-                options.permission_timeout,
-            ]
-            .iter()
-            .any(Duration::is_zero)
-        {
+        let limits = Limits {
+            request: options.request_timeout,
+            prompt: options.prompt_timeout,
+            permission: options.permission_timeout,
+        };
+        if !options.cwd.is_absolute() || !limits.valid() {
             return Err(Error::InvalidLaunch);
         }
         let mut command = Command::new(&options.program);
@@ -174,13 +192,30 @@ impl Client {
         let mut child = command.spawn()?;
         let stdout = child.stdout.take().ok_or(Error::Closed)?;
         let stdin = child.stdin.take().ok_or(Error::Closed)?;
+        Self::initialize(
+            wire::lines(stdout, stdin),
+            Some(child),
+            options.cwd,
+            limits,
+            permissions,
+        )
+        .await
+    }
+
+    async fn initialize(
+        transport: impl agent_client_protocol::ConnectTo<agent_client_protocol::Client> + 'static,
+        mut child: Option<Child>,
+        cwd: PathBuf,
+        limits: Limits,
+        permissions: Option<Permissions>,
+    ) -> Result<Self, Error> {
         let (ready, connected) = oneshot::channel();
         let (updates, _) = broadcast::channel(256);
         let coordinator = Arc::new(Coordinator::default());
         let events = updates.clone();
         let turns = coordinator.clone();
         let capture_turns = coordinator.clone();
-        let approval_timeout = options.permission_timeout;
+        let approval_timeout = limits.permission;
         let driver = tokio::spawn(async move {
             let _ = agent_client_protocol::Client.builder()
                 .on_receive_notification(async move |message: UntypedMessage, _cx| {
@@ -226,7 +261,7 @@ impl Client {
                         None => RequestPermissionOutcome::Cancelled,
                     }))
                 }, agent_client_protocol::on_receive_request!())
-                .connect_with(wire::lines(stdout, stdin), async move |connection: ConnectionTo<Agent>| {
+                .connect_with(transport, async move |connection: ConnectionTo<Agent>| {
                     ready.send(connection.clone()).map_err(|_| agent_client_protocol::Error::internal_error())?;
                     connection.incoming_closed().await;
                     Ok(())
@@ -243,14 +278,16 @@ impl Client {
             }
             Ok((connection, response))
         };
-        let setup = tokio::time::timeout(options.request_timeout, startup)
+        let setup = tokio::time::timeout(limits.request, startup)
             .await
             .unwrap_or(Err(Error::Timeout));
         let (connection, init) = match setup {
             Ok(pair) => pair,
             Err(error) => {
                 driver.abort();
-                let _ = child.kill().await;
+                if let Some(child) = &mut child {
+                    let _ = child.kill().await;
+                }
                 return Err(error);
             }
         };
@@ -258,12 +295,12 @@ impl Client {
             connection,
             driver,
             child,
-            cwd: options.cwd,
+            cwd,
             init,
             updates,
             coordinator,
-            request_timeout: options.request_timeout,
-            prompt_timeout: options.prompt_timeout,
+            request_timeout: limits.request,
+            prompt_timeout: limits.prompt,
         })
     }
     pub fn initialized(&self) -> &InitializeResponse {
@@ -511,11 +548,12 @@ impl Client {
     /// grandchildren or undo agent work.
     pub async fn shutdown(mut self) -> Result<ExitStatus, Error> {
         self.driver.abort();
-        if let Some(status) = self.child.try_wait()? {
+        let child = self.child.as_mut().ok_or(Error::Closed)?;
+        if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        self.child.start_kill()?;
-        self.child.wait().await.map_err(Into::into)
+        child.start_kill()?;
+        child.wait().await.map_err(Into::into)
     }
 }
 

@@ -1,0 +1,508 @@
+use futures::StreamExt;
+use nix::{
+    errno::Errno,
+    sys::signal::{Signal, killpg},
+    unistd::Pid,
+};
+use std::{
+    fs, os::unix::fs::PermissionsExt, path::Path, process::Stdio, sync::Arc, time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream},
+    process::{Child, ChildStdin, Command},
+    signal::unix::{SignalKind, signal},
+    sync::{Semaphore, watch},
+    task::JoinSet,
+    time,
+};
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::{
+    WebSocketStream, accept_hdr_async_with_config,
+    tungstenite::{
+        Message,
+        handshake::server::{ErrorResponse, Request, Response},
+        http::{HeaderValue, StatusCode, Version, header},
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    },
+};
+use uuid::Uuid;
+
+use super::{
+    NetworkError, Result, config,
+    config::ServeFile,
+    rpc::{Route, Session},
+    socket_limits, socket_write, transport_write,
+};
+use crate::wire;
+
+const CONNECTION_LIMIT: usize = 16;
+const STARTUP: Duration = Duration::from_secs(10);
+const IDLE: Duration = Duration::from_secs(15 * 60);
+const CLEANUP: Duration = Duration::from_secs(3);
+// Native Harness budgets ten seconds to settle active runs after ACP EOF.
+const CHILD_EOF_GRACE: Duration = Duration::from_secs(12);
+
+struct Policy {
+    config: ServeFile,
+    token: [u8; 32],
+    tls: Option<TlsAcceptor>,
+}
+
+/// Serve one trusted operator profile on its configured ACP endpoint.
+pub async fn serve(path: &Path) -> Result<()> {
+    let policy = Arc::new(Policy::load(path)?);
+    let listener = TcpListener::bind(policy.config.listen).await?;
+    let (stop, _) = watch::channel(false);
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let (scheme, local) = (
+        if policy.tls.is_some() { "wss" } else { "ws" },
+        listener.local_addr()?,
+    );
+    eprintln!("soulsteads-acp: listening on {scheme}://{local}/acp");
+    let permits = Arc::new(Semaphore::new(CONNECTION_LIMIT));
+    let mut connections = JoinSet::new();
+    let mut cleanup_failed = false;
+    let listener_result = loop {
+        tokio::select! {
+            _ = term.recv() => break Ok(()),
+            _ = interrupt.recv() => break Ok(()),
+            Some(joined) = connections.join_next() => {
+                report(joined, &mut cleanup_failed);
+            }
+            result = listener.accept() => {
+                let (stream, _) = match result {
+                    Ok(accepted) => accepted,
+                    Err(error) => break Err(error),
+                };
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let policy = policy.clone();
+                let stop = stop.subscribe();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    accept(stream, policy, stop).await
+                });
+            }
+        }
+    };
+    drop(listener);
+    stop.send_replace(true);
+    while let Some(joined) = connections.join_next().await {
+        report(joined, &mut cleanup_failed);
+    }
+    if cleanup_failed {
+        return Err(NetworkError::ChildCleanup);
+    }
+    listener_result.map_err(Into::into)
+}
+
+fn report(
+    joined: std::result::Result<Result<()>, tokio::task::JoinError>,
+    cleanup_failed: &mut bool,
+) {
+    if matches!(joined, Err(_) | Ok(Err(NetworkError::ChildCleanup))) {
+        *cleanup_failed = true;
+        eprintln!("soulsteads-acp: child cleanup failed");
+    }
+}
+
+impl Policy {
+    fn load(path: &Path) -> Result<Self> {
+        if nix::unistd::geteuid().is_root() {
+            return Err(NetworkError::Configuration(
+                "ACP harness service must run as an unprivileged user",
+            ));
+        }
+        let mut config: ServeFile = config::load(path)?;
+        let workspace = config.workspace.canonicalize()?;
+        let program = config.program.canonicalize()?;
+        let config_path = path.canonicalize()?;
+        let metadata = fs::metadata(&program)?;
+        if !config.workspace.is_absolute()
+            || workspace.to_str().is_none()
+            || workspace.parent().is_none()
+            || !workspace.is_dir()
+            || !config.program.is_absolute()
+            || !metadata.is_file()
+            || metadata.permissions().mode() & 0o111 == 0
+            || metadata.permissions().mode() & 0o6000 != 0
+            || program.starts_with(&workspace)
+            || config_path.starts_with(&workspace)
+        {
+            return Err(NetworkError::Configuration(
+                "workspace, program, or profile path is invalid",
+            ));
+        }
+        // Do not allow a client-supplied PATH or broad inheritance. An operator
+        // may explicitly reference an already injected, process-local variable.
+        if config.args.len() > 128
+            || config.env.len() + config.pass_env.len() > 128
+            || config.args.iter().any(|arg| arg.contains('\0'))
+            || config
+                .env
+                .iter()
+                .any(|(name, value)| !env_name(name) || value.contains('\0'))
+        {
+            return Err(NetworkError::Configuration(
+                "invalid operator launch arguments or environment",
+            ));
+        }
+        for name in &config.pass_env {
+            if !env_name(name) || config.env.contains_key(name) {
+                return Err(NetworkError::Configuration(
+                    "invalid operator environment reference",
+                ));
+            }
+            let value = std::env::var(name).map_err(|_| {
+                NetworkError::Configuration("operator environment reference unavailable")
+            })?;
+            config.env.insert(name.clone(), value);
+        }
+        config.workspace = workspace;
+        config.program = program;
+        let token = config::token(&config.token_file, Some(&config.workspace))?;
+        let token = config::token_hash(&token);
+        let tls = config
+            .tls
+            .as_ref()
+            .map(|paths| config::server_tls(paths, &config.workspace))
+            .transpose()?
+            .map(TlsAcceptor::from);
+        if tls.is_none() && !config.listen.ip().is_loopback() {
+            return Err(NetworkError::Configuration(
+                "non-loopback ACP listeners require TLS",
+            ));
+        }
+        Ok(Self { config, token, tls })
+    }
+}
+
+fn env_name(name: &str) -> bool {
+    let mut chars = name.bytes();
+    chars
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && chars.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+trait WireStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> WireStream for T {}
+
+async fn accept(
+    stream: TcpStream,
+    policy: Arc<Policy>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let handshake = async {
+        let stream: Box<dyn WireStream> = match &policy.tls {
+            Some(tls) => Box::new(
+                tls.accept(stream)
+                    .await
+                    .map_err(|_| NetworkError::Handshake)?,
+            ),
+            None => Box::new(stream),
+        };
+        accept_hdr_async_with_config(
+            stream,
+            |request: &Request, response| authorize(request, response, &policy.token),
+            Some(socket_limits()),
+        )
+        .await
+        .map_err(|_| NetworkError::Handshake)
+    };
+    let mut socket = tokio::select! {
+        _ = stop.changed() => return Ok(()),
+        result = time::timeout(STARTUP, handshake) => result.map_err(|_| NetworkError::Timeout)??,
+    };
+    let mut session = Session::default();
+    let startup = tokio::select! {
+        _ = stop.changed() => None,
+        result = time::timeout(STARTUP, initialize(&mut socket, &policy.config, &mut session)) => {
+            Some(result.map_err(|_| NetworkError::Timeout)??)
+        }
+    };
+    let Some(first) = startup else {
+        service_close(&mut socket, CloseCode::Away).await;
+        return Ok(());
+    };
+    let Some(first) = first else {
+        return Ok(());
+    };
+    let mut process = OwnedChild::start(&policy.config)?;
+    let Some(mut stdin) = process.child.stdin.take() else {
+        return process
+            .finish(std::future::pending())
+            .await
+            .and(Err(NetworkError::Closed));
+    };
+    let Some(stdout) = process.child.stdout.take() else {
+        drop(stdin);
+        return process
+            .finish(std::future::pending())
+            .await
+            .and(Err(NetworkError::Closed));
+    };
+    let mut from_child = wire::incoming(stdout);
+    let drive = async {
+        transport_write(&mut stdin, &first).await?;
+        let idle = time::sleep(IDLE);
+        tokio::pin!(idle);
+        loop {
+            let deadline = session.deadline();
+            tokio::select! {
+                _ = &mut idle => break Err(NetworkError::Timeout),
+                _ = wait_deadline(deadline) => {
+                    for next in session.expire()? {
+                        dispatch(&mut socket, &mut stdin, next).await?;
+                    }
+                }
+                received = socket.next() => {
+                    let Some(received) = received else { break Ok(()); };
+                    match received.map_err(|_| NetworkError::Closed)? {
+                        Message::Text(text) => {
+                            let next = session.client(&text, &policy.config.workspace)?;
+                            dispatch(&mut socket, &mut stdin, next).await?;
+                            for pending in session.cancelled_approvals() {
+                                dispatch(&mut socket, &mut stdin, pending).await?;
+                            }
+                        }
+                        Message::Ping(_) => super::flush(&mut socket).await?,
+                        Message::Close(_) => {
+                            let _ = super::flush(&mut socket).await;
+                            break Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                line = from_child.next() => {
+                    let Some(line) = line else { break Ok(()); };
+                    for next in session.child(&line?, policy.config.allow_approval, &policy.config.controls)? {
+                        dispatch(&mut socket, &mut stdin, next).await?;
+                    }
+                }
+            }
+            idle.as_mut().reset(time::Instant::now() + IDLE);
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        _ = stop.changed() => None,
+        result = drive => Some(result),
+    };
+    drop(stdin);
+    let drain = async move {
+        // Keep the pipe open and discard trailing output. The child may flush
+        // final updates as it cancels its own runs and stops its MCP servers.
+        while matches!(from_child.next().await, Some(Ok(_))) {}
+    };
+    if result.is_none() {
+        let code = if session.has_pending() {
+            CloseCode::Restart
+        } else {
+            CloseCode::Away
+        };
+        let (_, cleanup) = tokio::join!(service_close(&mut socket, code), process.finish(drain));
+        return cleanup;
+    }
+    drop(socket);
+    process.finish(drain).await?;
+    result.unwrap_or(Ok(()))
+}
+
+async fn service_close(socket: &mut WebSocketStream<Box<dyn WireStream>>, code: CloseCode) {
+    let _ = super::send(
+        socket,
+        Message::Close(Some(CloseFrame {
+            code,
+            reason: "ACP listener stopping".into(),
+        })),
+    )
+    .await;
+}
+
+async fn wait_deadline(deadline: Option<time::Instant>) {
+    if let Some(deadline) = deadline {
+        time::sleep_until(deadline).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn initialize(
+    socket: &mut WebSocketStream<Box<dyn WireStream>>,
+    config: &ServeFile,
+    session: &mut Session,
+) -> Result<Option<super::json::Value>> {
+    while let Some(message) = socket.next().await {
+        match message.map_err(|_| NetworkError::Closed)? {
+            Message::Text(text) => match session.client(&text, &config.workspace)? {
+                Route::Child(value) => return Ok(Some(value)),
+                Route::Client(value) => socket_write(socket, &value).await?,
+                Route::Ignore => {}
+            },
+            Message::Ping(_) => super::flush(socket).await?,
+            Message::Close(_) => {
+                let _ = super::flush(socket).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+async fn dispatch(
+    socket: &mut WebSocketStream<Box<dyn WireStream>>,
+    stdin: &mut ChildStdin,
+    message: Route,
+) -> Result<()> {
+    match message {
+        Route::Client(value) => socket_write(socket, &value).await,
+        Route::Child(value) => transport_write(stdin, &value).await,
+        Route::Ignore => Ok(()),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn authorize(
+    request: &Request,
+    mut response: Response,
+    token_hash: &[u8; 32],
+) -> std::result::Result<Response, ErrorResponse> {
+    let uri = request.uri();
+    let headers = request.headers();
+    if uri.path() != "/acp" || uri.scheme().is_some() || uri.authority().is_some() {
+        return Err(reject(StatusCode::NOT_FOUND));
+    }
+    if request.version() != Version::HTTP_11
+        || uri.query().is_some()
+        || headers.contains_key(header::TRANSFER_ENCODING)
+        || headers
+            .get_all(header::CONTENT_LENGTH)
+            .iter()
+            .any(|v| v != "0")
+    {
+        return Err(reject(StatusCode::BAD_REQUEST));
+    }
+    if headers.contains_key(header::ORIGIN) {
+        return Err(reject(StatusCode::FORBIDDEN));
+    }
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    let bearer = authorization.next().map(HeaderValue::as_bytes);
+    let valid = bearer.is_some_and(|header| {
+        let Some((scheme, token)) = header.split_at_checked(7) else {
+            return false;
+        };
+        scheme.eq_ignore_ascii_case(b"Bearer ")
+            && (32..=128).contains(&token.len())
+            && bool::from(token_hash.ct_eq(&config::token_hash(token)))
+    });
+    if !valid || authorization.next().is_some() {
+        let mut denied = reject(StatusCode::UNAUTHORIZED);
+        denied
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return Err(denied);
+    }
+    let connection = Uuid::new_v4().to_string();
+    response.headers_mut().insert(
+        "acp-connection-id",
+        HeaderValue::from_str(&connection).expect("UUID is a valid header"),
+    );
+    Ok(response)
+}
+
+fn reject(status: StatusCode) -> ErrorResponse {
+    let mut response = ErrorResponse::new(None);
+    *response.status_mut() = status;
+    response
+}
+
+struct OwnedChild {
+    child: Child,
+    group: Option<Pid>,
+}
+
+impl OwnedChild {
+    fn start(config: &ServeFile) -> Result<Self> {
+        let mut command = Command::new(&config.program);
+        command
+            .args(&config.args)
+            .current_dir(&config.workspace)
+            .env_clear()
+            .envs(&config.env)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let child = command.spawn()?;
+        let group = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or(NetworkError::ChildCleanup)?;
+        Ok(Self {
+            child,
+            group: Some(Pid::from_raw(group)),
+        })
+    }
+
+    async fn finish(mut self, drain: impl Future<Output = ()>) -> Result<()> {
+        // Keep the leader unreaped until its group is signalled, even when
+        // the executable exited normally. This pins the owned group identity.
+        let _ = time::timeout(CHILD_EOF_GRACE, async {
+            tokio::select! {
+                _ = self.leader_exited() => {}
+                _ = drain => self.leader_exited().await,
+            }
+        })
+        .await;
+        self.kill_group()?;
+        time::timeout(CLEANUP, self.child.wait())
+            .await
+            .map_err(|_| NetworkError::ChildCleanup)?
+            .map_err(|_| NetworkError::ChildCleanup)?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    async fn leader_exited(&self) {
+        use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+        let group = self.group.expect("child group is pinned during cleanup");
+        let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG;
+        loop {
+            match waitid(Id::Pid(group), flags) {
+                Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => return,
+                Ok(_) | Err(Errno::EINTR) => time::sleep(Duration::from_millis(20)).await,
+                Err(_) => return std::future::pending().await,
+            }
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+    async fn leader_exited(&self) {
+        // On other Unix targets keep the same cooperative window without
+        // relying on support for a non-reaping wait.
+        std::future::pending().await;
+    }
+
+    fn kill_group(&mut self) -> Result<()> {
+        if let Some(group) = self.group {
+            match killpg(group, Signal::SIGKILL) {
+                Ok(()) | Err(Errno::ESRCH) => self.group = None,
+                Err(_) => return Err(NetworkError::ChildCleanup),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        let _ = self.kill_group();
+    }
+}

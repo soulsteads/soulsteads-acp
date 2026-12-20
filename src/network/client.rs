@@ -1,0 +1,212 @@
+use super::json::{Value, parse};
+use super::{
+    Endpoint, NetworkError, Result, config,
+    rpc::{self, Route},
+    socket_limits, socket_write, transport_io_error, transport_write,
+};
+use crate::{Client, Error, Limits, Permissions, wire};
+use agent_client_protocol::Lines;
+use futures::{SinkExt, StreamExt};
+use std::{collections::HashSet, ops::Deref, path::PathBuf, time::Duration};
+use tokio::{net::TcpStream, time};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    tungstenite::{
+        Message,
+        client::IntoClientRequest,
+        http::{HeaderValue, header::AUTHORIZATION},
+        protocol::frame::coding::CloseCode,
+    },
+};
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// An authenticated ACP v1 client on a network connection. Its session methods
+/// use the same SDK and permissions handler as the local client.
+pub struct NetworkClient(Client);
+
+impl NetworkClient {
+    /// Dial the operator-selected endpoint and negotiate ACP v1. The working
+    /// directory is interpreted by the remote harness. The stdio bridge alias
+    /// is unavailable here because the typed caller chooses the remote path.
+    pub async fn connect(
+        endpoint: Endpoint,
+        workspace: PathBuf,
+        permissions: Option<Permissions>,
+    ) -> std::result::Result<Self, Error> {
+        if !workspace.is_absolute() || endpoint.workspace_alias.is_some() {
+            return Err(Error::InvalidLaunch);
+        }
+        let socket = dial(&endpoint).await.map_err(|_| Error::Network)?;
+        let (outgoing, incoming) = socket.split();
+        let incoming = incoming.filter_map(|item| async {
+            match item {
+                Ok(Message::Text(text)) => Some(
+                    parse_line(&text)
+                        .map(|x| x.to_string())
+                        .map_err(transport_io_error),
+                ),
+                Ok(Message::Close(_)) => Some(Err(transport_io_error(NetworkError::Closed))),
+                Err(_) => Some(Err(transport_io_error(NetworkError::Closed))),
+                _ => None,
+            }
+        });
+        let outgoing = Box::pin(futures::sink::unfold(
+            outgoing,
+            |mut socket, line: String| async move {
+                if line.len() >= wire::MAX_FRAME {
+                    return Err(transport_io_error(NetworkError::Protocol));
+                }
+                time::timeout(
+                    super::WRITE_TIMEOUT,
+                    socket.send(Message::Text(line.into())),
+                )
+                .await
+                .map_err(|_| transport_io_error(NetworkError::Timeout))?
+                .map_err(|_| transport_io_error(NetworkError::Closed))?;
+                Ok(socket)
+            },
+        ));
+        let client = Client::initialize(
+            Lines::new(outgoing, Box::pin(incoming)),
+            None,
+            workspace,
+            Limits {
+                request: Duration::from_secs(15),
+                prompt: Duration::from_secs(600),
+                permission: Duration::from_secs(60),
+            },
+            permissions,
+        )
+        .await?;
+        Ok(Self(client))
+    }
+
+    /// End the transport connection and wait for the local driver to stop.
+    /// A disconnected client cannot establish whether a remote effect occurred.
+    pub async fn close(mut self) {
+        self.0.driver.abort();
+        let _ = (&mut self.0.driver).await;
+    }
+}
+
+impl Deref for NetworkClient {
+    type Target = Client;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+async fn dial(endpoint: &Endpoint) -> Result<Socket> {
+    let address = config::endpoint(&endpoint.endpoint)?;
+    let mut request = address
+        .as_str()
+        .into_client_request()
+        .map_err(|_| NetworkError::Handshake)?;
+    let token = config::token(&endpoint.token_file, None)?;
+    let mut authorization = b"Bearer ".to_vec();
+    authorization.extend_from_slice(&token);
+    let mut header =
+        HeaderValue::from_bytes(&authorization).map_err(|_| NetworkError::Handshake)?;
+    header.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, header);
+    let connector = if address.scheme() == "wss" {
+        Some(Connector::Rustls(config::client_tls(
+            endpoint.ca_file.as_deref(),
+        )?))
+    } else {
+        if endpoint.ca_file.is_some() {
+            return Err(NetworkError::Configuration("a CA file requires WSS"));
+        }
+        None
+    };
+    let (socket, response) = time::timeout(
+        Duration::from_secs(10),
+        connect_async_tls_with_config(request, Some(socket_limits()), true, connector),
+    )
+    .await
+    .map_err(|_| NetworkError::Timeout)?
+    .map_err(|_| NetworkError::Handshake)?;
+    let mut ids = response.headers().get_all("acp-connection-id").iter();
+    if !ids.next().is_some_and(|id| {
+        let bytes = id.as_bytes();
+        (1..=256).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_graphic)
+    }) || ids.next().is_some()
+    {
+        return Err(NetworkError::Handshake);
+    }
+    Ok(socket)
+}
+
+/// Bridge local ACP v1 stdio to the exact configured WebSocket endpoint.
+pub async fn bridge_stdio(endpoint: Endpoint) -> Result<()> {
+    config::alias(endpoint.workspace_alias.as_ref())?;
+    let mut socket = dial(&endpoint).await?;
+    let mut input = wire::incoming(tokio::io::stdin());
+    let mut output = tokio::io::stdout();
+    let mut pending = HashSet::new();
+    loop {
+        tokio::select! {
+            line = input.next() => {
+                let Some(line) = line else {
+                    let _ = super::send(&mut socket, Message::Close(None)).await;
+                    return Ok(());
+                };
+                match rpc::mapped_line(&line?, endpoint.workspace_alias.as_ref())? {
+                    Route::Child(value) => {
+                        if value["method"].is_string() && let Some(id) = rpc::id(&value["id"]) {
+                            if pending.len() >= 8192 {
+                                return Err(NetworkError::Protocol);
+                            }
+                            pending.insert(id);
+                        }
+                        socket_write(&mut socket, &value).await?;
+                    }
+                    Route::Client(value) => transport_write(&mut output, &value).await?,
+                    Route::Ignore => {}
+                }
+            }
+            message = socket.next() => {
+                match message {
+                    Some(Ok(Message::Text(text))) => {
+                        let value = parse_line(&text)?;
+                        transport_write(&mut output, &value).await?;
+                        if value.get("method").is_none()
+                            && (value.get("result").is_some() != value.get("error").is_some())
+                            && let Some(id) = rpc::id(&value["id"])
+                        {
+                            pending.remove(&id);
+                        }
+                    }
+                    Some(Ok(Message::Ping(_))) => super::flush(&mut socket).await?,
+                    Some(Ok(Message::Close(frame))) => {
+                        let _ = super::flush(&mut socket).await;
+                        if !pending.is_empty() {
+                            return Err(NetworkError::Interrupted);
+                        }
+                        return match frame.map(|frame| frame.code) {
+                            None | Some(CloseCode::Normal | CloseCode::Away) => Ok(()),
+                            _ => Err(NetworkError::Closed),
+                        };
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => return Err(if pending.is_empty() {
+                        NetworkError::Closed
+                    } else {
+                        NetworkError::Interrupted
+                    }),
+                }
+            }
+        }
+    }
+}
+
+fn parse_line(input: &str) -> Result<Value> {
+    let value = parse(input).map_err(|_| NetworkError::Protocol)?;
+    if value.is_object() && value["jsonrpc"] == "2.0" {
+        Ok(value)
+    } else {
+        Err(NetworkError::Protocol)
+    }
+}
