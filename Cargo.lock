@@ -699,7 +699,9 @@ dependencies = [
  "h2",
  "http",
  "http-body",
+ "httparse",
  "httpdate",
+ "itoa",
  "pin-project-lite",
  "smallvec",
  "tokio",
@@ -1521,6 +1523,7 @@ name = "soulsteads-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "base64",
  "bytes",
  "futures",
  "http-body-util",

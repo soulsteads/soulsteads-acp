@@ -6,11 +6,13 @@ mod config;
 mod http;
 mod http_client;
 mod json;
+mod opencode;
 mod rpc;
 mod server;
 
 pub use client::{NetworkClient, bridge_stdio};
 pub use config::{Endpoint, WorkspaceAlias};
+pub use opencode::bridge as bridge_opencode;
 pub use server::serve;
 
 pub(crate) type Result<T> = std::result::Result<T, NetworkError>;

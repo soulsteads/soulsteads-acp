@@ -8,7 +8,7 @@ do not need to depend on any other Soulsteads product.
 | Harness | Example launch command | Where ACP comes from |
 | --- | --- | --- |
 | Pi | `soulsteads-messaging --acp-adapter pi` | Soulsteads adapter translates [Pi RPC](https://docs.pi.dev/latest/cli-integration) to ACP. The standalone adapter binary is `pi-acp-rust`. |
-| OpenCode | `opencode acp` | [Native ACP mode](https://opencode.ai/docs/cli/acp). The optional Soulsteads adapter is `opencode-acp-rust` or `--acp-adapter opencode`. |
+| OpenCode | `opencode acp` or `soulsteads-acp opencode --config /path/to/adapter.json` | [OpenCode ACP mode](https://opencode.ai/docs/cli/acp) or the [Soulsteads native REST adapter](NETWORK.md#opencode-native-api). |
 | Codex | `soulsteads-messaging --acp-adapter codex` | Soulsteads `codex-acp-rust` adapter or the [ACP project Codex adapter](https://github.com/agentclientprotocol/codex-acp). |
 | Claude Code | `soulsteads-messaging --acp-adapter claude` | Soulsteads `claude-acp-rust` adapter or the [ACP project Claude adapter](https://github.com/agentclientprotocol/claude-agent-acp) in v1-compatible mode. |
 | GitHub Copilot CLI | `copilot --acp --stdio` | [Native ACP mode](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server). |
