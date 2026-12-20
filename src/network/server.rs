@@ -520,7 +520,7 @@ impl OwnedChild {
     async fn leader_exited(&self) {
         // On other Unix targets keep the same cooperative window without
         // relying on support for a non-reaping wait.
-        std::future::pending().await;
+        std::future::pending::<()>().await;
     }
 
     fn kill_group(&mut self) -> Result<()> {
