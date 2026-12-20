@@ -1,4 +1,4 @@
-use soulsteads_acp::network::{Endpoint, NetworkError, bridge_stdio, serve};
+use soulsteads_acp::network::{Endpoint, NetworkError, bridge_opencode, bridge_stdio, serve};
 use std::path::PathBuf;
 
 fn main() {
@@ -22,7 +22,7 @@ fn main() {
 async fn run() -> Result<(), NetworkError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args == ["--help"] || args == ["-h"] {
-        println!("Usage: soulsteads-acp <serve|connect> --config ABSOLUTE_JSON_PATH");
+        println!("Usage: soulsteads-acp <serve|connect|opencode> --config ABSOLUTE_JSON_PATH");
         return Ok(());
     }
     if args == ["--version"] {
@@ -35,12 +35,13 @@ async fn run() -> Result<(), NetworkError> {
             match command.to_str() {
                 Some("serve") => return serve(&path).await,
                 Some("connect") => return bridge_stdio(Endpoint::from_file(&path)?).await,
+                Some("opencode") => return bridge_opencode(&path).await,
                 _ => {}
             }
         }
         _ => {}
     }
     Err(NetworkError::Configuration(
-        "expected <serve|connect> --config ABSOLUTE_JSON_PATH",
+        "expected <serve|connect|opencode> --config ABSOLUTE_JSON_PATH",
     ))
 }

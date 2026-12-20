@@ -108,6 +108,78 @@ request. A native current-mode notification can suspend mode changes if its
 value is outside the published catalogue. It cannot add a choice. Mode changes,
 configuration changes and prompts are serial within a connection.
 
+### OpenCode native API
+
+The installed network binary includes an adapter for OpenCode 2.6.4. It owns
+one OpenCode `serve` process per session and translates the authenticated
+native REST API and its event stream into ACP. The same adapter works over
+local stdio, WSS and Streamable HTTP. Use
+`soulsteads-acp opencode --config /srv/private/opencode-adapter.json`
+as a local ACP executable, or set the network server's `program` to the
+absolute path to `soulsteads-acp` and use these settings.
+
+```json
+{
+  "args": ["opencode", "--config", "/srv/private/opencode-adapter.json"],
+  "allow_approval": true,
+  "controls": {
+    "normalized_commands": true,
+    "modes": ["build", "plan"],
+    "config_options": {"model": ["review-provider/review-model"]},
+    "native_commands": ["review-summary"]
+  }
+}
+```
+
+Use the same canonical workspace in the network server file and the private
+adapter file.
+
+```json
+{
+  "program": "/opt/opencode/2.6.4/opencode",
+  "workspace": "/srv/workspaces/review",
+  "profile": "/srv/private/opencode",
+  "models": ["review-provider/review-model"],
+  "modes": ["build", "plan"],
+  "commands": ["review-summary"]
+}
+```
+
+The operator owns the profile directory, mode `0700`, and its native
+`opencode.json`, mode `0400` or `0600`. Place the native provider settings
+and any supported login references in that private profile. The adapter
+sets the child's home to that directory and places its XDG configuration,
+cache, data and state in the corresponding `config`, `cache`, `data`,
+and `state` subdirectories. The installed executable and profile are outside
+the workspace. The profile selects the provider's tool policy and the
+operator supplies OS containment. Use a dedicated native profile for each
+trust boundary.
+
+The first model and mode entries are selected when a session is created.
+Available options must also be advertised by the native server. Remote
+clients receive the intersection with the network profile's controls.
+The optional `commands` list selects reviewed argument-free commands defined
+under `command` in the private `opencode.json`. Each command uses the session's
+model and primary agent. A native command template may use inference.
+It must have a native command entry and complete in the same session.
+
+Each session uses an OpenCode database in memory and a generated native
+server password separate from the network bearer. This profile supports
+fresh sessions, text prompts, typed mode/model selection, and one-time
+permission decisions on exact paths inside the workspace. Configure
+OpenCode to ask for the reads that require an ACP approval. Other kinds
+of native permission requests receive a rejection. A refused native
+read and an explicit cancel can both interrupt execution in OpenCode.
+The ACP result distinguishes `refusal` from `cancelled` and reports the
+native outcome in `_meta["soulsteads-acp/opencode"]`.
+
+The adapter confirms cancellation and completion against the live native
+session and its recorded messages. If the native turn loses its stream or
+its completion cannot be confirmed, the connection ends with the original
+turn unresolved. A fresh connection creates fresh native state.
+
+[OpenCode server documentation](https://opencode.ai/docs/server/)
+
 ### Normalized session commands
 
 Enable the optional command interface with `"normalized_commands": true`

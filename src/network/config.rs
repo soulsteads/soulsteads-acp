@@ -245,7 +245,12 @@ pub(super) fn alias(alias: Option<&WorkspaceAlias>) -> Result<()> {
     Ok(())
 }
 
-fn bytes(path: &Path, limit: usize, private: bool, outside: Option<&Path>) -> Result<Vec<u8>> {
+pub(super) fn bytes(
+    path: &Path,
+    limit: usize,
+    private: bool,
+    outside: Option<&Path>,
+) -> Result<Vec<u8>> {
     let invalid = || NetworkError::Configuration("invalid configuration, credential, or PEM file");
     if !path.is_absolute() {
         return Err(invalid());

@@ -6,6 +6,8 @@ profile. No chat platform, Soulsteads service, or model runtime is required.
 Install the optional network feature to share a configured agent over
 authenticated WebSocket or opt-in Streamable HTTP over HTTP/2.
 See [network ACP](docs/NETWORK.md).
+The network binary also includes a native REST adapter for
+[OpenCode 2.6.4](docs/NETWORK.md#opencode-native-api).
 
 ## Try it
 
