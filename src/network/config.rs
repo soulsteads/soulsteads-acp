@@ -1,0 +1,253 @@
+use nix::{libc, unistd::geteuid};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, Read},
+    net::SocketAddr,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use url::{Host, Url};
+
+use super::{NetworkError, Result};
+
+const MAX_CONFIG: usize = 64 * 1024;
+const MAX_PEM: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ServeFile {
+    pub(super) listen: SocketAddr,
+    pub(super) token_file: PathBuf,
+    pub(super) workspace: PathBuf,
+    pub(super) program: PathBuf,
+    #[serde(default)]
+    pub(super) args: Vec<String>,
+    #[serde(default)]
+    pub(super) env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) pass_env: Vec<String>,
+    #[serde(default)]
+    pub(super) allow_approval: bool,
+    #[serde(default)]
+    pub(super) controls: Controls,
+    pub(super) tls: Option<TlsFiles>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Controls {
+    #[serde(default)]
+    pub(super) modes: Vec<String>,
+    #[serde(default)]
+    pub(super) config_options: BTreeMap<String, Vec<String>>,
+}
+
+impl Controls {
+    pub(super) fn mode(&self, mode: &str) -> bool {
+        self.modes.iter().any(|allowed| allowed == mode)
+    }
+
+    pub(super) fn setting(&self, config: &str, value: &str) -> bool {
+        self.config_options
+            .get(config)
+            .is_some_and(|values| values.iter().any(|allowed| allowed == value))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TlsFiles {
+    cert_file: PathBuf,
+    key_file: PathBuf,
+}
+
+/// Operator-supplied network endpoint and credential references.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endpoint {
+    /// Exact ACP endpoint, including the /acp path.
+    pub endpoint: String,
+    /// Owner-only bearer token file.
+    pub token_file: PathBuf,
+    /// Optional private trust roots in PEM format, replacing the public roots.
+    pub ca_file: Option<PathBuf>,
+    /// Optional exact workspace mapping used by the stdio bridge.
+    pub workspace_alias: Option<WorkspaceAlias>,
+}
+
+/// Map one local ACP workspace path to the operator-provisioned remote path.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceAlias {
+    pub local: PathBuf,
+    pub remote: PathBuf,
+}
+
+impl Endpoint {
+    /// Read a bounded endpoint configuration from a private regular file.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        load(path)
+    }
+}
+
+pub(super) fn load<D: serde::de::DeserializeOwned>(path: &Path) -> Result<D> {
+    let data = bytes(path, MAX_CONFIG, true, None)?;
+    serde_json::from_slice(&data)
+        .map_err(|_| NetworkError::Configuration("invalid JSON configuration"))
+}
+
+pub(super) fn token(path: &Path, outside: Option<&Path>) -> Result<Vec<u8>> {
+    let data = bytes(path, 130, true, outside)?;
+    let value = data.strip_suffix(b"\n").unwrap_or(&data);
+    let value = value.strip_suffix(b"\r").unwrap_or(value);
+    let mut unpadded = value;
+    while let Some(prefix) = unpadded.strip_suffix(b"=") {
+        unpadded = prefix;
+    }
+    if !(32..=128).contains(&value.len())
+        || unpadded.is_empty()
+        || !unpadded
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
+    {
+        return Err(NetworkError::Configuration("invalid bearer token file"));
+    }
+    Ok(value.to_vec())
+}
+
+pub(super) fn token_hash(value: &[u8]) -> [u8; 32] {
+    Sha256::digest(value).into()
+}
+
+pub(super) fn server_tls(tls: &TlsFiles, workspace: &Path) -> Result<Arc<ServerConfig>> {
+    let chain = certificates(&tls.cert_file, Some(workspace))?;
+    let key = bytes(&tls.key_file, MAX_PEM, true, Some(workspace))?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(key.as_slice()))
+        .ok()
+        .flatten()
+        .ok_or(NetworkError::Configuration("invalid TLS private key"))?;
+    let mut config =
+        ServerConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| NetworkError::Configuration("invalid TLS versions"))?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .map_err(|_| NetworkError::Configuration("invalid TLS certificate and key"))?;
+    config.alpn_protocols.push(b"http/1.1".to_vec());
+    Ok(Arc::new(config))
+}
+
+pub(super) fn client_tls(ca_file: Option<&Path>) -> Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    if let Some(path) = ca_file {
+        for cert in certificates(path, None)? {
+            roots
+                .add(cert)
+                .map_err(|_| NetworkError::Configuration("invalid CA trust anchor"))?;
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let mut config =
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| NetworkError::Configuration("invalid TLS versions"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    config.alpn_protocols.push(b"http/1.1".to_vec());
+    Ok(Arc::new(config))
+}
+
+fn certificates(
+    path: &Path,
+    outside: Option<&Path>,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
+    let pem = bytes(path, MAX_PEM, false, outside)?;
+    let certs = rustls_pemfile::certs(&mut BufReader::new(pem.as_slice()))
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|_| NetworkError::Configuration("invalid PEM certificate"))?;
+    if certs.is_empty() {
+        return Err(NetworkError::Configuration("missing PEM certificate"));
+    }
+    Ok(certs)
+}
+
+pub(super) fn endpoint(value: &str) -> Result<Url> {
+    let invalid = || NetworkError::Configuration("invalid ACP WebSocket endpoint");
+    if value.len() > 2048 {
+        return Err(invalid());
+    }
+    let parsed = Url::parse(value).map_err(|_| invalid())?;
+    if parsed.path() != "/acp"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host().is_none()
+        || parsed.as_str() != value
+    {
+        return Err(invalid());
+    }
+    match (parsed.scheme(), parsed.host()) {
+        ("wss", _) => Ok(parsed),
+        ("ws", Some(Host::Ipv4(ip))) if ip.is_loopback() => Ok(parsed),
+        ("ws", Some(Host::Ipv6(ip))) if ip.is_loopback() => Ok(parsed),
+        _ => Err(invalid()),
+    }
+}
+
+pub(super) fn alias(alias: Option<&WorkspaceAlias>) -> Result<()> {
+    if let Some(alias) = alias
+        && (!alias.local.is_absolute()
+            || !alias.remote.is_absolute()
+            || alias.local.to_str().is_none()
+            || alias.remote.to_str().is_none())
+    {
+        return Err(NetworkError::Configuration("invalid workspace alias"));
+    }
+    Ok(())
+}
+
+fn bytes(path: &Path, limit: usize, private: bool, outside: Option<&Path>) -> Result<Vec<u8>> {
+    let invalid = || NetworkError::Configuration("invalid configuration, credential, or PEM file");
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    let canonical = path.canonicalize().map_err(|_| invalid())?;
+    if outside.is_some_and(|workspace| canonical.starts_with(workspace)) {
+        return Err(invalid());
+    }
+    let mut file: File = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| invalid())?;
+    let opened = file.metadata().map_err(|_| invalid())?;
+    let named = fs::metadata(&canonical).map_err(|_| invalid())?;
+    if !opened.is_file()
+        || opened.dev() != named.dev()
+        || opened.ino() != named.ino()
+        || path.canonicalize().map_err(|_| invalid())? != canonical
+        || opened.len() > limit as u64
+        || (private
+            && (opened.uid() != geteuid().as_raw()
+                || !matches!(opened.mode() & 0o7777, 0o400 | 0o600)
+                || opened.nlink() != 1))
+    {
+        return Err(invalid());
+    }
+    let mut contents = Vec::new();
+    (&mut file)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut contents)
+        .map_err(|_| invalid())?;
+    if contents.len() > limit {
+        return Err(invalid());
+    }
+    Ok(contents)
+}
