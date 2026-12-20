@@ -45,9 +45,28 @@ pub(super) struct Controls {
     pub(super) modes: Vec<String>,
     #[serde(default)]
     pub(super) config_options: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub(super) normalized_commands: bool,
+    #[serde(default)]
+    pub(super) native_commands: Vec<String>,
 }
 
 impl Controls {
+    pub(super) fn validate_commands(&self) -> Result<()> {
+        if (!self.normalized_commands && !self.native_commands.is_empty())
+            || self.native_commands.len() > 64
+            || self
+                .native_commands
+                .iter()
+                .any(|name| !super::commands::native_name(name))
+        {
+            return Err(NetworkError::Configuration(
+                "invalid operator native command allowlist",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn mode(&self, mode: &str) -> bool {
         self.modes.iter().any(|allowed| allowed == mode)
     }

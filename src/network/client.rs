@@ -165,6 +165,7 @@ pub async fn bridge_stdio(endpoint: Endpoint) -> Result<()> {
                     }
                     Route::Client(value) => transport_write(&mut output, &value).await?,
                     Route::Ignore => {}
+                    Route::Control { .. } => return Err(NetworkError::Protocol),
                 }
             }
             message = socket.next() => {
