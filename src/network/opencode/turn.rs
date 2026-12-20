@@ -646,6 +646,7 @@ mod tests {
         let work = root.path().join("work");
         let other = root.path().join("outside");
         std::fs::create_dir(&work).unwrap();
+        let work = work.canonicalize().unwrap();
         std::fs::write(&other, "synthetic").unwrap();
         std::fs::write(work.join("ok"), "synthetic").unwrap();
         std::os::unix::fs::symlink(&other, work.join("link")).unwrap();

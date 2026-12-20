@@ -157,6 +157,63 @@ fn fixture() {
     }
 }
 
+struct ServerProcess {
+    child: Child,
+    diagnostics: tokio::task::JoinHandle<ShutdownDiagnostics>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShutdownDiagnostics {
+    websocket_cleanup_failed: bool,
+    http_cleanup_failed: bool,
+    unclean_child_exit: bool,
+    stderr_read_failed: bool,
+}
+
+impl ShutdownDiagnostics {
+    fn observe(&mut self, line: &str) {
+        match line {
+            "soulsteads-acp: child cleanup failed" => self.websocket_cleanup_failed = true,
+            "soulsteads-acp: HTTP child cleanup failed" => self.http_cleanup_failed = true,
+            "soulsteads-acp: ACP child did not stop cleanly" => self.unclean_child_exit = true,
+            _ => {}
+        }
+    }
+}
+
+fn diagnose_shutdown_markers() {
+    for (line, expected) in [
+        (
+            "soulsteads-acp: child cleanup failed",
+            ShutdownDiagnostics {
+                websocket_cleanup_failed: true,
+                ..ShutdownDiagnostics::default()
+            },
+        ),
+        (
+            "soulsteads-acp: HTTP child cleanup failed",
+            ShutdownDiagnostics {
+                http_cleanup_failed: true,
+                ..ShutdownDiagnostics::default()
+            },
+        ),
+        (
+            "soulsteads-acp: ACP child did not stop cleanly",
+            ShutdownDiagnostics {
+                unclean_child_exit: true,
+                ..ShutdownDiagnostics::default()
+            },
+        ),
+    ] {
+        let mut diagnostics = ShutdownDiagnostics::default();
+        diagnostics.observe(&format!("prefix {line}"));
+        diagnostics.observe(&format!("{line}: fixture-only redaction canary"));
+        assert_eq!(diagnostics, ShutdownDiagnostics::default());
+        diagnostics.observe(line);
+        assert_eq!(diagnostics, expected);
+    }
+}
+
 struct Settings {
     root: tempfile::TempDir,
     workspace: PathBuf,
@@ -189,7 +246,7 @@ impl Settings {
         }
     }
 
-    async fn start(&self, allow_approval: bool) -> (Child, String) {
+    async fn start(&self, allow_approval: bool) -> (ServerProcess, String) {
         let config = self.root.path().join("server.json");
         let bytes = json!({
             "listen":"127.0.0.1:0","token_file":self.token_file,
@@ -221,7 +278,27 @@ impl Settings {
             .strip_prefix("soulsteads-acp: listening on ")
             .unwrap()
             .to_owned();
-        (process, address)
+        let diagnostics = tokio::spawn(async move {
+            let mut diagnostics = ShutdownDiagnostics::default();
+            loop {
+                match stderr.next_line().await {
+                    Ok(Some(line)) => diagnostics.observe(&line),
+                    Ok(None) => break,
+                    Err(_) => {
+                        diagnostics.stderr_read_failed = true;
+                        break;
+                    }
+                }
+            }
+            diagnostics
+        });
+        (
+            ServerProcess {
+                child: process,
+                diagnostics,
+            },
+            address,
+        )
     }
 }
 
@@ -418,16 +495,32 @@ fn is_running(pid: nix::unistd::Pid) -> bool {
     true
 }
 
-async fn stop(mut process: Child) {
-    let pid = nix::unistd::Pid::from_raw(process.id().unwrap() as i32);
+async fn stop(process: ServerProcess, stage: &str) {
+    use std::{os::unix::process::ExitStatusExt, time::Instant};
+
+    let ServerProcess {
+        mut child,
+        diagnostics,
+    } = process;
+    let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+    let started = Instant::now();
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
-    assert!(
-        timeout(TEARDOWN, process.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
+    let outcome = timeout(TEARDOWN, async {
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, diagnostics.await))
+    })
+    .await;
+    eprintln!(
+        "ACP shutdown stage={stage} pid={pid} elapsed_ms={}",
+        started.elapsed().as_millis()
     );
+    let (status, diagnostics) = outcome.unwrap().unwrap();
+    eprintln!(
+        "ACP shutdown stage={stage} code={:?} signal={:?} diagnostics={diagnostics:?}",
+        status.code(),
+        status.signal(),
+    );
+    assert!(status.success());
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -440,6 +533,7 @@ async fn main() {
         std::thread::sleep(Duration::from_secs(30));
         return;
     }
+    diagnose_shutdown_markers();
     let settings = Settings::new();
     let (server, address) = settings.start(true).await;
     for (token, origin, status) in [("wrong", false, 401), (settings.token.as_str(), true, 403)] {
@@ -592,7 +686,7 @@ async fn main() {
     );
     client.close().await;
     observe_bridge(&settings, &address).await;
-    stop(server).await;
+    stop(server, "approval-enabled").await;
 
     let denied = Settings::new();
     let (server, address) = denied.start(false).await;
@@ -618,6 +712,6 @@ async fn main() {
     assert_eq!(response.text, "denied");
     assert!(!denied.workspace.join("allowed.txt").exists());
     client.close().await;
-    stop(server).await;
+    stop(server, "approval-disabled").await;
     println!("network client, stdio bridge, scope, cancellation, and approval controls passed");
 }

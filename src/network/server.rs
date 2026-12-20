@@ -520,13 +520,20 @@ impl OwnedChild {
     async fn leader_exited(&self) {
         // On other Unix targets keep the same cooperative window without
         // relying on support for a non-reaping wait.
-        std::future::pending().await;
+        std::future::pending::<()>().await;
     }
 
     fn kill_group(&mut self) -> Result<()> {
         if let Some(group) = self.group {
             match killpg(group, Signal::SIGKILL) {
                 Ok(()) | Err(Errno::ESRCH) => self.group = None,
+                #[cfg(target_os = "macos")]
+                Err(Errno::EPERM)
+                    if self.child.id() == u32::try_from(group.as_raw()).ok()
+                        && macos_group_has_only_exited_leader(group) =>
+                {
+                    self.group = None;
+                }
                 Err(_) => return Err(NetworkError::ChildCleanup),
             }
         }
@@ -537,5 +544,137 @@ impl OwnedChild {
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         let _ = self.kill_group();
+    }
+}
+
+// Darwin excludes zombies from POSIX process-group signaling. An existing
+// group containing only its unreaped leader can therefore return EPERM.
+#[cfg(target_os = "macos")]
+fn macos_group_has_only_exited_leader(group: Pid) -> bool {
+    use libproc::processes::{ProcFilter, pids_by_type};
+
+    let Some(pid) = rustix::process::Pid::from_raw(group.as_raw()) else {
+        return false;
+    };
+    let Ok(leader) = u32::try_from(group.as_raw()) else {
+        return false;
+    };
+    if leader <= 1 || !matches!(macos_child_exit(pid), Ok(Some(_))) {
+        return false;
+    }
+
+    // Darwin's group query sizes its buffer for the system process count
+    // plus slack. The locked enumeration includes live and zombie members.
+    macos_is_sole_member(
+        leader,
+        pids_by_type(ProcFilter::ByProgramGroup { pgrpid: leader }),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_child_exit(
+    pid: rustix::process::Pid,
+) -> rustix::io::Result<Option<rustix::process::WaitIdStatus>> {
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+
+    // The Darwin P_PID selector observes the owned child; NOWAIT keeps
+    // its PID pinned until the group membership check and final reap.
+    waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .map(|status| {
+        status.filter(|status| {
+            status.raw_signo() == nix::libc::SIGCHLD
+                && (status.exited() || status.killed() || status.dumped())
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_is_sole_member(leader: u32, members: std::io::Result<Vec<u32>>) -> bool {
+    matches!(members, Ok(members) if members == [leader])
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_cleanup_tests {
+    use super::*;
+    use nix::libc;
+
+    fn launch(group: libc::pid_t) -> Child {
+        let mut command = Command::new("/bin/cat");
+        command
+            .process_group(group)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        command.spawn().unwrap()
+    }
+
+    async fn reap(child: &mut Child) -> std::process::ExitStatus {
+        time::timeout(CLEANUP, child.wait()).await.unwrap().unwrap()
+    }
+
+    #[test]
+    fn darwin_cleanup_rejects_denied_or_ambiguous_membership() {
+        let leader = 123;
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!macos_is_sole_member(leader, Err(denied)));
+        assert!(!macos_is_sole_member(leader, Ok(vec![])));
+        assert!(!macos_is_sole_member(leader, Ok(vec![456])));
+        assert!(!macos_is_sole_member(leader, Ok(vec![123, 456])));
+        assert!(macos_is_sole_member(leader, Ok(vec![123])));
+    }
+
+    #[tokio::test]
+    async fn darwin_cleanup_requires_the_pinned_group_to_contain_only_the_exited_leader() {
+        use std::{io::Write, os::unix::process::ExitStatusExt};
+
+        let leader = launch(0);
+        let group = Pid::from_raw(i32::try_from(leader.id().unwrap()).unwrap());
+        let mut member = launch(group.as_raw());
+        let mut process = OwnedChild {
+            child: leader,
+            group: Some(group),
+        };
+        assert!(!macos_group_has_only_exited_leader(group));
+        drop(process.child.stdin.take());
+        // Wait for an actual non-reaping exit witness. A live group member
+        // must still make the production proof reject the group.
+        time::timeout(CLEANUP, async {
+            loop {
+                let pid = rustix::process::Pid::from_raw(group.as_raw()).unwrap();
+                if let Some(status) = macos_child_exit(pid).unwrap() {
+                    assert!(status.exited());
+                    break;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!macos_group_has_only_exited_leader(group));
+        assert!(member.try_wait().unwrap().is_none());
+        assert_eq!(killpg(group, Signal::SIGKILL), Ok(()));
+        assert_eq!(reap(&mut member).await.signal(), Some(libc::SIGKILL));
+        assert!(macos_group_has_only_exited_leader(group));
+
+        // The owned leader remains pinned. Record the real OS result rather
+        // than manufacture an EPERM on systems that treat the group as gone.
+        let signal_result = killpg(group, Signal::SIGKILL);
+        writeln!(
+            std::io::stderr().lock(),
+            "Darwin exited-only owned ACP group signal: {signal_result:?}"
+        )
+        .unwrap();
+        assert!(matches!(
+            signal_result,
+            Ok(()) | Err(Errno::EPERM) | Err(Errno::ESRCH)
+        ));
+        process.kill_group().unwrap();
+        assert!(process.group.is_none());
+        assert!(reap(&mut process.child).await.success());
+        assert!(!macos_group_has_only_exited_leader(group));
     }
 }
