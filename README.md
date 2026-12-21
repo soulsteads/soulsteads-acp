@@ -1,93 +1,31 @@
 # Soulsteads ACP
 
-Run a local coding agent from Rust over the Agent Client Protocol. Bring a
-trusted ACP executable (or a harness adapter) and your own authenticated model
-profile. No chat platform, Soulsteads service, or model runtime is required.
-Install the optional network feature to share a configured agent over
-authenticated WebSocket or opt-in Streamable HTTP over HTTP/2.
-See [network ACP](docs/NETWORK.md).
-The network binary also includes a native REST adapter for
-[OpenCode 2.6.4](docs/NETWORK.md#opencode-native-api).
+**Put an existing coding agent inside your Rust app without writing an ACP client yourself.**
+
+Build an editor integration, a terminal tool, or a workflow that hands an agent a task and follows its progress. The crate starts the agent, opens a session, sends prompts, and streams updates back to your app. You choose which executable to trust and how to handle permission requests.
+
+Bring an ACP-capable agent or adapter and your own model sign-in. No chat platform, Soulsteads service, or model runtime is required.
+
+## What you can build
+
+**An “Explain this project” action in an editor.** Start an installed coding agent in the open project and show its progress beside the files the user is reading. The editor doesn’t have to build its own model picker or manage the agent’s sign-in.
+
+**A release-prep step that drafts, but doesn’t publish.** Send a one-off request to summarize a change, collect the text, and put the draft in front of a human. Your workflow decides what to do with the result and whether to allow any permission request.
+
+**A tool that works with more than one agent.** Start with your team’s preferred agent, then let someone point the same app at a different compatible executable. You keep the app’s interface; individual agent capabilities can still differ.
 
 ## Try it
 
-From this checkout, pass the prompt, executable, and then its normal ACP-mode
-arguments:
-
-```sh
-cargo run --locked --example ask -- 'Explain the layout of this workspace.' /absolute/path/to/agent [agent-args]
-```
-
-Replace `[agent-args]` with arguments supported by your agent, or omit them.
-The example uses the current directory as the workspace, inherits your shell
-environment for your existing login, and does not approve permission requests.
-
-See [supported harnesses and launch commands](docs/HARNESSES.md), including
-how to verify your installed version or add another ACP adapter.
+Use the [terminal example](docs/CLIENT-GUIDE.md#try-it) to ask an installed agent to explain your current workspace. See the [agent launch commands](docs/HARNESSES.md) for supported harnesses and adapters.
 
 ## Use it from Rust
 
-```rust,no_run
-use soulsteads_acp::{Client, Launch};
+- [Open a session, send a prompt, and collect updates](docs/CLIENT-GUIDE.md#use-it-from-rust)
+- [Use an agent for a one-shot workflow](docs/WORKFLOW-HOSTS.md)
+- [Share a configured agent over an authenticated network connection](docs/NETWORK.md), an optional feature
+- [Run an installed OpenCode executable](docs/NETWORK.md#opencode-native-api) through the optional native adapter
 
-# #[tokio::main(flavor = "current_thread")]
-# async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let options = Launch::new("/absolute/path/to/agent", std::env::current_dir()?);
-let client = Client::connect(options, None).await?;
-let session = client.new_session(vec![]).await?.session_id;
-let mut updates = client.subscribe();
-let result = client.start_prompt(session, vec!["Hello".into()])?.finish().await?;
-while let Ok(update) = updates.try_recv() {
-    println!("{}", update.update);
-}
-println!("{:?}", result.stop_reason);
-client.shutdown().await?;
-# Ok(())
-# }
-```
+<a name="what-it-owns"></a>
+Permission prompts are declined by default. The crate is a protocol client, not a sandbox; only start a trusted executable. [Read the library’s scope and test commands](docs/CLIENT-GUIDE.md#what-it-owns).
 
-For continuous output, drain the update receiver while waiting on the turn,
-as the terminal example does. Its bounded channel reports lag to the consumer.
-Pass MCP server declarations when creating or attaching a session. Loading or
-resuming existing sessions depends on what the agent implements; an error
-doesn't silently create a new session.
-
-Session controls are optional agent capabilities. `list_sessions` requests one
-page for the configured working directory and accepts the previous page's
-`next_cursor`. `set_session_mode` and `set_session_config_option` take the IDs and
-values advertised by the agent; await the change before starting a prompt.
-Agents that do not support a control return their own protocol error.
-
-For one-shot jobs, see [bounded text capture for workflow hosts](docs/WORKFLOW-HOSTS.md).
-This path collects text independently of the live-update subscriber.
-
-## What it owns
-
-- Starts a direct subprocess, negotiates ACP v1, and bounds stdio frames.
-  The [official Rust SDK](https://github.com/agentclientprotocol/rust-sdk)
-  owns the protocol, schema, and JSON-RPC request dispatch.
-- Provides typed session and prompt requests, streams updates without stripping
-  extension fields, and supports one in-flight turn per subprocess. Explicit
-  cancellation is cooperative. A timeout requires a fresh connection, with
-  no automatic replay.
-- Cancels permission requests by default. A caller may provide a timed
-  `Permissions` callback to select an option explicitly offered by the agent
-  during the current turn. Client-side file and terminal capabilities aren't
-  advertised. This is not a sandbox: the executable runs with your OS
-  permissions. The library clears the inherited environment by default.
-- Stops and reaps the direct child on explicit shutdown. It doesn't guarantee
-  stopping descendant processes or undoing work.
-
-Development: `cargo test --locked --all-targets` runs independent JSON-RPC
-fixtures through real subprocess stdio. To also exercise a real Soulsteads
-Harness binary against a no-credentials model fixture:
-
-```sh
-cargo build --locked --example ask
-python3 scripts/smoke_harness.py target/debug/examples/ask /path/to/soulsteads-harness
-```
-
-Python is needed only for this optional integration check, not by the crate
-or the terminal example.
-
-Licensed under [Apache-2.0](LICENSE).
+[Apache-2.0](LICENSE).
