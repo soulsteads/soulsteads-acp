@@ -516,10 +516,29 @@ impl OwnedChild {
         }
     }
 
-    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+    #[cfg(target_os = "macos")]
     async fn leader_exited(&self) {
-        // On other Unix targets keep the same cooperative window without
-        // relying on support for a non-reaping wait.
+        let group = self.group.expect("child group is pinned during cleanup");
+        let Some(pid) = rustix::process::Pid::from_raw(group.as_raw()) else {
+            return std::future::pending().await;
+        };
+        loop {
+            match macos_child_exit(pid) {
+                Ok(Some(_)) => return,
+                Ok(None) | Err(rustix::io::Errno::INTR) => {
+                    time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(_) => return std::future::pending().await,
+            }
+        }
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "uclibc"))
+    )))]
+    async fn leader_exited(&self) {
+        // Retain the cooperative window where no non-reaping wait is available.
         std::future::pending::<()>().await;
     }
 
@@ -625,6 +644,27 @@ mod macos_cleanup_tests {
         assert!(!macos_is_sole_member(leader, Ok(vec![456])));
         assert!(!macos_is_sole_member(leader, Ok(vec![123, 456])));
         assert!(macos_is_sole_member(leader, Ok(vec![123])));
+    }
+
+    #[tokio::test]
+    async fn darwin_cooperative_child_finishes_before_the_eof_grace() {
+        let child = launch(0);
+        let group = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+        let mut process = OwnedChild {
+            child,
+            group: Some(group),
+        };
+        assert!(
+            time::timeout(Duration::from_millis(80), process.leader_exited())
+                .await
+                .is_err()
+        );
+        drop(process.child.stdin.take());
+        // A fast child is still owned until finish signals the group and reaps it.
+        time::timeout(CLEANUP, process.finish(std::future::pending()))
+            .await
+            .expect("cooperative child exhausted the EOF grace")
+            .unwrap();
     }
 
     #[tokio::test]
