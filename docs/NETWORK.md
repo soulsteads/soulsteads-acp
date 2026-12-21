@@ -1,6 +1,6 @@
 # Network ACP
 
-Install the standalone ACP binary on Unix with
+Use the [native release packages](RELEASES.md), or install the standalone ACP binary from a reviewed Unix checkout with
 `cargo install --locked --path . --features network`. From a checkout you
 can also run `cargo build --locked --features network --bin soulsteads-acp`.
 The Rust library without this feature keeps its local stdio interface.

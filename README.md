@@ -23,7 +23,7 @@ Use the [terminal example](docs/CLIENT-GUIDE.md#try-it) to ask an installed agen
 - [Open a session, send a prompt, and collect updates](docs/CLIENT-GUIDE.md#use-it-from-rust)
 - [Use an agent for a one-shot workflow](docs/WORKFLOW-HOSTS.md)
 - [Share a configured agent over an authenticated network connection](docs/NETWORK.md), an optional feature
-- [Connect to an existing OpenCode server](docs/NETWORK.md#opencode-native-api) through the optional native adapter
+- [Run an installed OpenCode executable](docs/NETWORK.md#opencode-native-api) through the optional native adapter
 
 <a name="what-it-owns"></a>
 Permission prompts are declined by default. The crate is a protocol client, not a sandbox; only start a trusted executable. [Read the library’s scope and test commands](docs/CLIENT-GUIDE.md#what-it-owns).
