@@ -7,9 +7,12 @@ import json
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
+from tempfile import TemporaryFile
 from urllib.parse import quote, unquote
+from zipfile import ZipFile
 
 PRODUCT = "soulsteads-acp"
 PLATFORMS = {"linux-x86_64": "amd64", "linux-aarch64": "arm64", "macos-arm64": None, "macos-x86_64": None}
@@ -18,6 +21,10 @@ SEMVER = re.compile(
     r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 )
 CHECKSUM = re.compile(r"([0-9a-f]{64})  ([a-zA-Z0-9_+~.-]+)")
+QUALIFICATION = re.compile(r"ACP qualification: run ([1-9][0-9]*) attempt ([1-9][0-9]*)")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
+MANIFEST = "SHA256SUMS"
 
 
 def payloads(tag, platform):
@@ -117,7 +124,101 @@ def collect(tag, staging, output, attempt):
 
 
 def get_json(path):
-    return json.loads(subprocess.check_output(["gh", "api", path], timeout=30))
+    return json.loads(subprocess.check_output(["gh", "api", "--hostname", "github.com", path], timeout=30))
+
+
+def qualification_receipt(body):
+    receipts = [line for line in (body or "").splitlines() if line.startswith("ACP qualification:")]
+    match = QUALIFICATION.fullmatch(receipts[0]) if len(receipts) == 1 else None
+    if not match:
+        raise ValueError("Release notes must identify one ACP qualification run and attempt.")
+    return tuple(map(int, match.groups()))
+
+
+def qualified_artifact(repo, commit, run_id, attempt):
+    workflow = get_json(f"repos/{repo}/actions/workflows/release.yml")
+    if workflow["path"] != RELEASE_WORKFLOW:
+        raise ValueError("Qualification workflow is not the native release workflow.")
+    run_path = f"repos/{repo}/actions/runs/{run_id}"
+    run = get_json(run_path)
+    selected = get_json(f"{run_path}/attempts/{attempt}")
+    repo_id = selected["repository"]["id"]
+    for source in (run, selected):
+        if (source["id"] != run_id or source["run_attempt"] != attempt
+                or source["workflow_id"] != workflow["id"] or source["path"] != RELEASE_WORKFLOW
+                or source["event"] != "workflow_dispatch" or source["head_branch"] != "main"
+                or source["head_sha"] != commit or source["status"] != "completed"
+                or source["conclusion"] != "success"
+                or (source["repository"]["id"], source["repository"]["full_name"]) != (repo_id, repo)
+                or (source["head_repository"]["id"], source["head_repository"]["full_name"]) != (repo_id, repo)):
+            raise ValueError("Qualification must be the selected successful main release run and current attempt.")
+
+    artifact_name = f"acp-verified-{commit}-attempt-{attempt}"
+    listing = get_json(f"{run_path}/artifacts?per_page=100&name={quote(artifact_name, safe='')}")
+    artifacts = [item for item in listing["artifacts"] if item["name"] == artifact_name]
+    if listing["total_count"] != len(listing["artifacts"]) or len(artifacts) != 1:
+        raise ValueError("Expected one exact qualified release aggregate.")
+    artifact = artifacts[0]
+    origin = artifact["workflow_run"]
+    if (artifact["expired"] or artifact["size_in_bytes"] <= 0
+            or not DIGEST.fullmatch(artifact.get("digest") or "")
+            or (origin["id"], origin["head_sha"], origin["head_branch"],
+                origin["repository_id"], origin["head_repository_id"])
+            != (run_id, commit, "main", repo_id, repo_id)):
+        raise ValueError("Qualified release aggregate is expired or has a mismatched origin or digest.")
+    return artifact
+
+
+def read_qualified_assets(repo, artifact, published, names):
+    with TemporaryFile() as archive:
+        subprocess.run(
+            ["gh", "api", "--hostname", "github.com", "--allow-escape-sequences",
+             f"repos/{repo}/actions/artifacts/{artifact['id']}/zip"],
+            stdout=archive, timeout=90, check=True,
+        )
+        if archive.tell() != artifact["size_in_bytes"]:
+            raise ValueError("Qualified aggregate size does not match its GitHub receipt.")
+        archive.seek(0)
+        if "sha256:" + file_digest(archive, "sha256").hexdigest() != artifact["digest"]:
+            raise ValueError("Qualified aggregate checksum does not match its GitHub receipt.")
+        with ZipFile(archive) as bundle:
+            if sorted(bundle.namelist()) != sorted([*names, MANIFEST]):
+                raise ValueError("Qualified aggregate must contain exactly six payloads and SHA256SUMS.")
+            for entry in bundle.infolist():
+                if (stat.S_IFMT(entry.external_attr >> 16) not in {0, stat.S_IFREG}
+                        or entry.file_size != published[entry.filename]["size"]):
+                    raise ValueError(f"Invalid or mismatched qualified entry: {entry.filename}.")
+            manifest_entry = bundle.getinfo(MANIFEST)
+            if manifest_entry.file_size > 8192:
+                raise ValueError("Qualified checksum manifest is too large.")
+            manifest = bundle.read(manifest_entry)
+            checksums = read_manifest(manifest, names)
+            for name, digest in checksums.items():
+                with bundle.open(name) as payload:
+                    if file_digest(payload, "sha256").hexdigest() != digest:
+                        raise ValueError(f"Qualified payload checksum differs from its manifest: {name}.")
+    return manifest, checksums
+
+
+def verify_published_files(repo, tag, published, names, manifest, checksums):
+    expected = {**checksums, MANIFEST: sha256(manifest).hexdigest()}
+    for name in [MANIFEST, *names]:
+        asset = published[name]
+        digest = "sha256:" + expected[name]
+        if asset["digest"] != digest:
+            raise ValueError(f"Published digest differs from the qualified build: {name}.")
+        with TemporaryFile() as content:
+            subprocess.run(
+                ["curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
+                 "--proto-redir", "=https", "--max-time", "45", "--max-filesize", str(asset["size"]),
+                 f"https://github.com/{repo}/releases/download/{quote(tag, safe='')}/{quote(name, safe='')}"],
+                stdout=content, timeout=50, check=True,
+            )
+            if content.tell() != asset["size"]:
+                raise ValueError(f"Published download size differs from the qualified build: {name}.")
+            content.seek(0)
+            if "sha256:" + file_digest(content, "sha256").hexdigest() != digest:
+                raise ValueError(f"Published download digest differs from the qualified build: {name}.")
 
 
 def verify_published(tag, repo, release_id, commit):
@@ -137,29 +238,23 @@ def verify_published(tag, repo, release_id, commit):
     refs = {row.split()[1]: row.split()[0] for row in published.splitlines()}
     if refs.get(ref+"^{}", refs.get(ref)) != commit:
         raise ValueError("The published tag does not peel to the exact tested commit.")
+    run_id, attempt = qualification_receipt(release.get("body"))
+    artifact = qualified_artifact(repo, commit, run_id, attempt)
     names = expected_names(tag)
     assets = get_json(f"repos/{repo}/releases/{release_id}/assets?per_page=100")
-    if sorted(asset["name"] for asset in assets) != sorted([*names, "SHA256SUMS"]):
+    if sorted(asset["name"] for asset in assets) != sorted([*names, MANIFEST]):
         raise ValueError("Expected six release payloads and SHA256SUMS.")
     named = {asset["name"]: asset for asset in assets}
     expected_url = f"https://github.com/{repo}/releases/download/{tag}/"
     for asset in named.values():
         if (asset["state"] != "uploaded" or asset["size"] <= 0
-                or not re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or "")
+                or not DIGEST.fullmatch(asset.get("digest") or "")
                 or unquote(asset["browser_download_url"]) != expected_url + asset["name"]):
             raise ValueError(f"Missing digest or unexpected release download URL for {asset['name']}.")
-    manifest = subprocess.check_output(
-        ["curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
-         "--proto-redir", "=https", "--max-time", "25", "--max-filesize", "8192",
-         f"https://github.com/{repo}/releases/download/{quote(tag, safe='')}/SHA256SUMS"], timeout=30,
-    )
-    if (not manifest.endswith(b"\n") or len(manifest) != named["SHA256SUMS"]["size"]
-            or "sha256:"+sha256(manifest).hexdigest() != named["SHA256SUMS"]["digest"]):
-        raise ValueError("The checksum manifest bytes do not match the recorded asset.")
-    checksums = read_manifest(manifest, names)
-    if any(named[name]["digest"] != "sha256:"+digest for name, digest in checksums.items()):
-        raise ValueError("The manifest must cover each exact staged asset and match its GitHub digest.")
-    print(f"Verified {repo} {tag} at {commit}: six existing assets and SHA256SUMS.")
+    manifest, checksums = read_qualified_assets(repo, artifact, named, names)
+    verify_published_files(repo, tag, named, names, manifest, checksums)
+    print(f"Verified {repo} {tag} at {commit} against qualification run {run_id} attempt {attempt}: "
+          "six existing assets and SHA256SUMS.")
 
 
 def main():

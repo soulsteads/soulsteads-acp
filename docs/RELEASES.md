@@ -30,3 +30,26 @@ checkout, explicitly enable `network`:
 cargo build --locked --release --features network --bin soulsteads-acp
 cargo install --locked --path . --features network
 ```
+
+## Qualify and publish a release
+
+Dispatch the **Native release packages** workflow on `main` with
+`expected_sha` set to the exact commit to tag. Wait for all four native jobs
+and the collector to succeed. The collector accepts one complete attempt.
+After a failed lane, choose **Re-run all jobs** so the collector receives four
+platform artifacts from the same attempt.
+
+Download the `acp-verified-<commit>-attempt-<attempt>` aggregate from the
+successful current attempt. Upload its four archives, two Debian packages
+and `SHA256SUMS` without modifying any of them. Include one plain line in
+the GitHub release notes with the selected qualification run ID and attempt:
+
+```text
+ACP qualification: run 123456789 attempt 1
+```
+
+Use the numeric run ID from the workflow run URL and the number shown for
+the successful attempt. The published-release check verifies the tag commit,
+the trusted main workflow run and attempt, and the official aggregate's
+checksums. It compares all seven public downloads with that aggregate and
+does not rebuild or upload assets. Publish while the aggregate is available.
