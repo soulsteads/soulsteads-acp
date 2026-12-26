@@ -76,88 +76,6 @@ fn block_input(block: &Value) -> Input<'_> {
     Input::Command { name, argument }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::network::json::parse;
-
-    #[test]
-    fn normalized_commands_require_a_visible_single_line() {
-        for text in [
-            "/model\u{2028}lab/b",
-            "/model\u{2029}lab/b",
-            "\n /help",
-            "/status\u{0085}",
-            "/model\tlab/b",
-            "/can\u{200b}cel",
-            "/\u{feff}retry",
-            "/st\u{200b}ats",
-            "/st\u{00a0}ats",
-            "/model lab/\u{202e}b",
-            "/mode\0safe",
-            "/model\0lab/b",
-        ] {
-            let block = Value::from(serde_json::json!({"type":"text","text":text}));
-            assert!(matches!(input(&[block]), Input::Invalid), "{text:?}");
-        }
-        for text in [
-            "Explain /retry\nwithout running it",
-            "/srv/work/models",
-            "\"/retry\"",
-            "/model/inputs",
-        ] {
-            let block = Value::from(serde_json::json!({"type":"text","text":text}));
-            assert!(matches!(input(&[block]), Input::Ordinary), "{text:?}");
-        }
-        let valid = Value::from(serde_json::json!({"type":"text","text":"  /model  lab/b "}));
-        assert!(matches!(
-            input(&[valid]),
-            Input::Command {
-                name: "model",
-                argument: "lab/b"
-            }
-        ));
-    }
-
-    #[test]
-    fn catalogue_replacement_revokes_argumentful_or_ambiguous_native_commands() {
-        let controls = Controls {
-            normalized_commands: true,
-            native_commands: ["stats", "compact"].map(str::to_owned).to_vec(),
-            ..Controls::default()
-        };
-        let mut catalog = Catalog::default();
-        let snapshots = [
-            (
-                true,
-                true,
-                r#"{"availableCommands":[{"name":"stats","description":"Stats"},{"name":"compact","description":"Compact","input":null}]}"#,
-            ),
-            (
-                false,
-                true,
-                r#"{"availableCommands":[{"name":"stats","description":"Needs input","input":{"hint":"label"}},{"name":"compact","description":"Compact"}]}"#,
-            ),
-            (
-                false,
-                false,
-                r#"{"availableCommands":[{"name":"stats","description":"ok"},{"name":"stats","description":"malformed","input":true},{"name":"compact","description":"Compact","input":[]}]}"#,
-            ),
-            (false, false, r#"{"availableCommands":null}"#),
-            (
-                true,
-                false,
-                r#"{"availableCommands":[{"name":"stats","description":"Restored"}]}"#,
-            ),
-        ];
-        for (stats, compact, snapshot) in snapshots {
-            catalog.replace_native(&parse(snapshot).unwrap(), &controls);
-            assert_eq!(catalog.native_offered("stats"), stats);
-            assert_eq!(catalog.native_offered("compact"), compact);
-        }
-    }
-}
-
 fn command_shaped(name: &str) -> bool {
     command_token(name)
         || (!name.contains('/')
@@ -252,5 +170,87 @@ impl Catalog {
                 .map(|(name, description)| (name.as_str(), description.as_str())),
         );
         entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::json::parse;
+
+    #[test]
+    fn normalized_commands_require_a_visible_single_line() {
+        for text in [
+            "/model\u{2028}lab/b",
+            "/model\u{2029}lab/b",
+            "\n /help",
+            "/status\u{0085}",
+            "/model\tlab/b",
+            "/can\u{200b}cel",
+            "/\u{feff}retry",
+            "/st\u{200b}ats",
+            "/st\u{00a0}ats",
+            "/model lab/\u{202e}b",
+            "/mode\0safe",
+            "/model\0lab/b",
+        ] {
+            let block = Value::from(serde_json::json!({"type":"text","text":text}));
+            assert!(matches!(input(&[block]), Input::Invalid), "{text:?}");
+        }
+        for text in [
+            "Explain /retry\nwithout running it",
+            "/srv/work/models",
+            "\"/retry\"",
+            "/model/inputs",
+        ] {
+            let block = Value::from(serde_json::json!({"type":"text","text":text}));
+            assert!(matches!(input(&[block]), Input::Ordinary), "{text:?}");
+        }
+        let valid = Value::from(serde_json::json!({"type":"text","text":"  /model  lab/b "}));
+        assert!(matches!(
+            input(&[valid]),
+            Input::Command {
+                name: "model",
+                argument: "lab/b"
+            }
+        ));
+    }
+
+    #[test]
+    fn catalogue_replacement_revokes_argumentful_or_ambiguous_native_commands() {
+        let controls = Controls {
+            normalized_commands: true,
+            native_commands: ["stats", "compact"].map(str::to_owned).to_vec(),
+            ..Controls::default()
+        };
+        let mut catalog = Catalog::default();
+        let snapshots = [
+            (
+                true,
+                true,
+                r#"{"availableCommands":[{"name":"stats","description":"Stats"},{"name":"compact","description":"Compact","input":null}]}"#,
+            ),
+            (
+                false,
+                true,
+                r#"{"availableCommands":[{"name":"stats","description":"Needs input","input":{"hint":"label"}},{"name":"compact","description":"Compact"}]}"#,
+            ),
+            (
+                false,
+                false,
+                r#"{"availableCommands":[{"name":"stats","description":"ok"},{"name":"stats","description":"malformed","input":true},{"name":"compact","description":"Compact","input":[]}]}"#,
+            ),
+            (false, false, r#"{"availableCommands":null}"#),
+            (
+                true,
+                false,
+                r#"{"availableCommands":[{"name":"stats","description":"Restored"}]}"#,
+            ),
+        ];
+        for (stats, compact, snapshot) in snapshots {
+            catalog.replace_native(&parse(snapshot).unwrap(), &controls);
+            assert_eq!(catalog.native_offered("stats"), stats);
+            assert_eq!(catalog.native_offered("compact"), compact);
+        }
     }
 }
