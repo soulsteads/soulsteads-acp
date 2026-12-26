@@ -9,6 +9,7 @@ Add the Git commit for the [v0.2.0 release](https://github.com/soulsteads/soulst
 ```toml
 [dependencies]
 soulsteads-acp = { git = "https://github.com/soulsteads/soulsteads-acp", rev = "86a6661872c51655faf86e1ea4b86ce2597ac87a" }
+tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
 The default client communicates with a trusted local ACP executable over stdio. Keep the selected executable, its ACP arguments, and your app's working directory in your own application configuration. The SDK does not install an agent, start a listener, or manage its login. Use [the release's terminal launch guidance](https://github.com/soulsteads/soulsteads-acp/tree/v0.2.0) for the pinned release; features described on main may not have shipped yet.
@@ -17,24 +18,37 @@ For the separate network-enabled CLI, use [native packages](RELEASES.md) rather 
 
 ## Use it from Rust
 
-```rust,no_run
+Save this ordinary Rust program as `src/main.rs` in your application:
+
+```rust
 use soulsteads_acp::{Client, Launch};
 
-# #[tokio::main(flavor = "current_thread")]
-# async fn main() -> Result<(), Box<dyn std::error::Error>> {
-let options = Launch::new("/absolute/path/to/agent", std::env::current_dir()?);
-let client = Client::connect(options, None).await?;
-let session = client.new_session(vec![]).await?.session_id;
-let mut updates = client.subscribe();
-let result = client.start_prompt(session, vec!["Hello".into()])?.finish().await?;
-while let Ok(update) = updates.try_recv() {
-    println!("{}", update.update);
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let program = args.next().ok_or("Pass an ACP executable path")?;
+    let mut launch = Launch::new(program, std::env::current_dir()?);
+    launch.args = args.collect();
+    let client = Client::connect(launch, None).await?;
+    let session = client.new_session(vec![]).await?.session_id;
+    let mut updates = client.subscribe();
+    let result = client.start_prompt(session, vec!["Hello".into()])?.finish().await?;
+    while let Ok(update) = updates.try_recv() {
+        println!("{}", update.update);
+    }
+    println!("{:?}", result.stop_reason);
+    client.shutdown().await?;
+    Ok(())
 }
-println!("{:?}", result.stop_reason);
-client.shutdown().await?;
-# Ok(())
-# }
 ```
+
+Build it with `cargo build`. To run it, select a trusted installed executable and its ACP-mode arguments:
+
+```sh
+cargo run -- /absolute/path/to/agent [agent-args]
+```
+
+Replace the path and arguments or omit the arguments if not required. The library does not inherit your shell environment by default. Configure the minimum environment or profile required by your selected agent; only enable environment inheritance deliberately for a trusted executable. Permission requests are declined by default, and the executable still has its normal OS permissions.
 
 For continuous output, drain the update receiver while waiting on the turn,
 as the terminal example does. Its bounded channel reports lag to the consumer.
