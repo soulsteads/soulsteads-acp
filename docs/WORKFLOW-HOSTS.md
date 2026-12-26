@@ -1,5 +1,11 @@
 # Using ACP in a workflow host
 
+This guide is for hosts that need to return one complete, size-bounded
+assistant result to another workflow step. The host keeps control of the
+trusted runner, the response schema and the decision to retry. Live progress
+is useful for display, but a lagging progress subscriber should not determine
+which final text the workflow receives.
+
 For a workflow step that needs a bounded, complete reply, use
 `start_text_prompt` rather than rebuilding the result from a best-effort
 live stream. For example:
@@ -30,13 +36,22 @@ client.shutdown().await?;
 # }
 ```
 
-Capture happens as ACP notifications arrive. A lagging progress subscriber does
-not affect the captured result. `AfterLastTool` drops pre-tool commentary,
-keeps text after the last new tool call ID, and ignores thoughts and tool status
-updates. Use `All` when you need every assistant message chunk. Text limits are
-in UTF-8 bytes per retained segment; a segment that ever exceeds the limit
-fails closed, even if a later tool call would otherwise discard it. Unique tool
-IDs are also bounded; neither limit returns partial output.
+## Choose the capture mode and limit
+
+Capture happens as ACP notifications arrive. A lagging progress subscriber
+does not affect the captured result.
+
+| Capture mode | What is retained |
+| --- | --- |
+| `AfterLastTool` | Text after the last new tool call ID. Drops pre-tool commentary, thoughts and tool status updates. |
+| `All` | Every assistant message chunk. |
+
+Text limits count UTF-8 bytes per retained segment. A segment that ever
+exceeds the limit fails closed, even if a later tool call would otherwise
+discard it. Unique tool IDs are also bounded; neither limit returns partial
+output.
+
+## Validate before acting
 
 A workflow host still owns trusted runner selection, permissions, process
 containment, prompt cancellation, retry and replay policy, usage and output
@@ -45,6 +60,7 @@ nor proof an action happened. Do not replay timed-out, cancelled, or ambiguous
 attempts based only on the state of the ACP connection. The crate does not import
 Forge or its policy.
 
+## Try the terminal example
 
 Try the same collection path in the terminal with
 `cargo run --example ask -- --capture 'A small task' /absolute/path/to/agent`.

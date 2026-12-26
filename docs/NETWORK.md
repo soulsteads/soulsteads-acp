@@ -1,11 +1,36 @@
 # Network ACP
 
+Use network ACP when a client cannot launch the agent directly on the same
+machine. The server operator chooses one trusted local harness, one
+workspace and one private profile before any client connects.
+
+| Goal | Path |
+| --- | --- |
+| Serve one fixed native agent | [Serve a fixed harness profile](#serve-a-fixed-harness-profile) |
+| Use authenticated HTTP/2 instead of WebSocket | [Serve Streamable HTTP](#serve-streamable-http-on-the-same-listener) |
+| Run the qualified OpenCode native adapter | [OpenCode native API](#opencode-native-api) |
+| Offer exact, operator-approved session commands | [Normalized session commands](#normalized-session-commands) |
+| Attach an existing stdio or typed Rust caller | [Connect a client](#connect-a-client) |
+
+A local stdio caller needs neither a bearer nor a listener; see the
+[local client guide](CLIENT-GUIDE.md). Remote authentication is not a sandbox
+or a grant to use arbitrary workspaces, models or tools.
+
 Use the [native release packages](RELEASES.md), or install the standalone ACP binary from a reviewed Unix checkout with
 `cargo install --locked --path . --features network`. From a checkout you
 can also run `cargo build --locked --features network --bin soulsteads-acp`.
 The Rust library without this feature keeps its local stdio interface.
 
 ## Serve a fixed harness profile
+
+**Before you start:**
+
+- Select the trusted harness executable, canonical workspace and private
+  agent profile.
+- Prepare a private bearer file and, for TLS, the certificate chain and key.
+  Give the intended client its bearer through a separate private file.
+- Decide the tool, approval and process-containment policy before the
+  listener starts.
 
 Run `soulsteads-acp serve --config /srv/private/server.json` with this
 operator-owned JSON file. Use absolute paths for the configuration, executable,
@@ -223,6 +248,8 @@ running turn's stream. Most typed clients should use the ordinary
 for its terminal result. Existing typed config, mode and cancellation
 controls remain available where the adapter and profile permit them.
 
+## Disconnect, cancellation and recovery
+
 Run the service as a dedicated user with access confined to the selected
 profile and workspace. A process group gives ordinary Unix descendant cleanup
 on disconnect, while full containment of a child that deliberately leaves its
@@ -235,20 +262,19 @@ This lets a harness stop its own tools and finish writing its records. The
 wrapper then signals only the process group it created and waits for its direct
 child. For tools running separately, the harness or the operator's isolation
 must provide cleanup. An interrupted operation may already have taken effect.
-An orderly remote WebSocket shutdown sends a closing frame, and an idle
-WSS bridge exits cleanly. When an HTTPS event stream ends remotely while
-idle, the bridge exits with `ACP HTTPS event stream ended`. SSE EOF alone
-cannot confirm an orderly remote shutdown. If one stream ends cleanly while
-a reply is outstanding on the other, the HTTPS client stops sending requests
-and briefly drains the remaining stream. It delivers a buffered reply when
-the remaining stream ends cleanly and all outstanding replies have arrived.
-The drain sends no permission decisions and cannot recover a lost reply.
-Closing the local stdin of an idle
-bridge closes WSS or completes the authenticated HTTPS DELETE for an
-initialized connection. A remote close with an unanswered request makes the
-bridge report an unknown outcome and emit no ACP terminal reply for it.
+### Interpret a connection ending
+
+| Observation | Client behavior |
+| --- | --- |
+| Orderly remote WebSocket shutdown | Remote sends a closing frame; an idle WSS bridge exits cleanly. |
+| Remote HTTPS event stream ends while idle | Bridge exits with `ACP HTTPS event stream ended`. SSE EOF alone cannot establish an orderly remote shutdown. |
+| One HTTPS stream ends cleanly with a reply pending on the other | Client stops sending requests and briefly drains the remaining stream. It delivers a buffered reply only when the remaining stream ends cleanly and all outstanding replies arrive. No permission decisions are sent during the drain; it cannot recover a lost reply. |
+| Local stdin closes on an idle bridge | Closes WSS or completes authenticated HTTPS DELETE for an initialized connection. |
+| Remote close with an unanswered request | Reports unknown outcome; emits no ACP terminal reply for the request. |
+
 Reconnect negotiates a fresh ACP connection. The current profile advertises
 neither loading nor resuming saved sessions. No prompt or permission is replayed.
+Inspect actual effects before making another request.
 
 ## Connect a client
 
@@ -294,6 +320,8 @@ client.close().await;
 # Ok(())
 # }
 ```
+
+## Check the connection and its limits
 
 The typed client takes the exact remote workspace directly. Omit
 `workspace_alias` from its endpoint configuration. Subscribe before prompting

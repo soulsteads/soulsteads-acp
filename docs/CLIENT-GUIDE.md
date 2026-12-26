@@ -2,6 +2,12 @@
 
 [Back to the project overview](../README.md)
 
+Use the Rust client when your application already has a trusted local ACP
+agent and wants to send prompts, consume updates and read the final stop
+reason. You do not need a network listener or any other Soulsteads product.
+For network hosting, use [Network ACP](NETWORK.md); for a bounded workflow
+result, use [Workflow hosts](WORKFLOW-HOSTS.md).
+
 ## Install the SDK
 
 Add the Git commit for the [v0.2.0 release](https://github.com/soulsteads/soulsteads-acp/releases/tag/v0.2.0) to your application's `Cargo.toml`:
@@ -56,6 +62,8 @@ Pass MCP server declarations when creating or attaching a session. Loading or
 resuming existing sessions depends on what the agent implements; an error
 doesn't silently create a new session.
 
+## Optional session controls
+
 Session controls are optional agent capabilities. `list_sessions` requests one
 page for the configured working directory and accepts the previous page's
 `next_cursor`. `set_session_mode` and `set_session_config_option` take the IDs and
@@ -77,6 +85,9 @@ cargo run --locked --example ask -- 'Explain the layout of this workspace.' /abs
 ```
 
 Replace `[agent-args]` with arguments supported by your agent, or omit them.
+A successful execution prints the agent's updates and terminal result. If
+negotiation fails, verify the precise executable and its ACP-mode arguments
+before changing models or authorizing anything.
 The example uses the current directory as the workspace, inherits your shell
 environment for your existing login, and does not approve permission requests.
 
@@ -99,6 +110,8 @@ how to verify your installed version or add another ACP adapter.
   permissions. The library clears the inherited environment by default.
 - Stops and reaps the direct child on explicit shutdown. It doesn't guarantee
   stopping descendant processes or undoing work.
+
+## Verify with a disposable fixture
 
 Development: `cargo test --locked --all-targets` runs independent JSON-RPC
 fixtures through real subprocess stdio. To also exercise a real Soulsteads
