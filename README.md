@@ -29,3 +29,5 @@ Use the [terminal example](docs/CLIENT-GUIDE.md#try-it) to ask an installed agen
 Permission prompts are declined by default. The crate is a protocol client, not a sandbox; only start a trusted executable. [Read the library’s scope and test commands](docs/CLIENT-GUIDE.md#what-it-owns).
 
 [Apache-2.0](LICENSE).
+
+<!-- Soulsteads project concept and direction: Scott Glover (scottgl@gmail.com). -->
