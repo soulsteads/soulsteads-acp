@@ -1,10 +1,14 @@
 # Soulsteads ACP
 
-**Put an existing coding agent inside your Rust app without writing an ACP client yourself.**
+**Build agent-powered tools around existing coding agents, not a new runtime.**
 
 Build an editor integration, a terminal tool, or a workflow that hands an agent a task and follows its progress. The crate starts the agent, opens a session, sends prompts, and streams updates back to your app. You choose which executable to trust and how to handle permission requests.
 
 Bring an ACP-capable agent or adapter and your own model sign-in. No chat platform, Soulsteads service, or model runtime is required.
+
+Soulsteads ACP is a Rust client library for the Agent Client Protocol. Use it to build a team-specific editor action or workflow with supported installed agents; your application retains control of permission handling and the user interface. It is not a general backend adapter for every assistant.
+
+*Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads), usable in an independent application.*
 
 ## What you can build
 
