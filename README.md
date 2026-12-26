@@ -4,17 +4,11 @@
 
 Soulsteads ACP is a Rust client library for the Agent Client Protocol (ACP). Build an editor, terminal tool or workflow around a supported installed coding agent instead of writing your own protocol client. Start sessions, send prompts and stream progress into your app. Bring your own ACP-capable agent or adapter and model sign-in; no additional Soulsteads service, model runtime or chat platform is required.
 
-[Try the terminal example](#try-it) · [Connect from Rust](#use-it-from-rust) · [Supported agents](docs/HARNESSES.md)
+[Add the released SDK](#add-acp-to-your-app) · [Connect from Rust](#use-it-from-rust) · [Supported agents](docs/HARNESSES.md) · [Optional developer example](#try-it)
 
-## Try it
+## Add ACP to your app
 
-From the repository checkout, ask an installed agent to explain your current workspace:
-
-```sh
-cargo run --locked --example ask -- 'Explain the layout of this workspace.' /absolute/path/to/agent [agent-args]
-```
-
-Replace the executable path and optional arguments with your agent's supported ACP launch command. The example uses your existing shell login and declines permission prompts. See the [terminal example guide](docs/CLIENT-GUIDE.md#try-it) and [agent launch commands](docs/HARNESSES.md).
+[Add the released SDK to your Cargo project](docs/CLIENT-GUIDE.md#install-the-sdk), then configure the ACP-capable agent your app will actually use. No terminal example or other service needs to run first. For the separate network CLI, [install a native ACP release](docs/RELEASES.md) and [configure your client and listener](docs/NETWORK.md).
 
 ## What you can build
 
@@ -30,6 +24,18 @@ Replace the executable path and optional arguments with your agent's supported A
 - [Use an agent for a one-shot workflow](docs/WORKFLOW-HOSTS.md)
 - [Share a configured agent over an authenticated network connection](docs/NETWORK.md), an optional feature
 - [Run an installed OpenCode executable](docs/NETWORK.md#opencode-native-api) through the optional native adapter
+
+<a name="try-it"></a>
+
+## Optional developer example
+
+From the repository checkout, ask an installed agent to explain your current workspace:
+
+```sh
+cargo run --locked --example ask -- 'Explain the layout of this workspace.' /absolute/path/to/agent [agent-args]
+```
+
+Replace the executable path and optional arguments with your agent's supported ACP launch command. The example uses your existing shell login and declines permission prompts. See the [terminal example guide](docs/CLIENT-GUIDE.md#try-it) and [agent launch commands](docs/HARNESSES.md).
 
 <a name="what-it-owns"></a>
 Permission prompts are declined by default. The crate is a protocol client, not a sandbox; only start a trusted executable. [Read the library’s scope and test commands](docs/CLIENT-GUIDE.md#what-it-owns).

@@ -2,21 +2,18 @@
 
 [Back to the project overview](../README.md)
 
-## Try it
+## Install the SDK
 
-From this checkout, pass the prompt, executable, and then its normal ACP-mode
-arguments:
+Add the Git commit for the [v0.2.0 release](https://github.com/soulsteads/soulsteads-acp/releases/tag/v0.2.0) to your application's `Cargo.toml`:
 
-```sh
-cargo run --locked --example ask -- 'Explain the layout of this workspace.' /absolute/path/to/agent [agent-args]
+```toml
+[dependencies]
+soulsteads-acp = { git = "https://github.com/soulsteads/soulsteads-acp", rev = "86a6661872c51655faf86e1ea4b86ce2597ac87a" }
 ```
 
-Replace `[agent-args]` with arguments supported by your agent, or omit them.
-The example uses the current directory as the workspace, inherits your shell
-environment for your existing login, and does not approve permission requests.
+The default client communicates with a trusted local ACP executable over stdio. Keep the selected executable, its ACP arguments, and your app's working directory in your own application configuration. The SDK does not install an agent, start a listener, or manage its login. Use [the release's terminal launch guidance](https://github.com/soulsteads/soulsteads-acp/tree/v0.2.0) for the pinned release; features described on main may not have shipped yet.
 
-See [supported harnesses and launch commands](../docs/HARNESSES.md), including
-how to verify your installed version or add another ACP adapter.
+For the separate network-enabled CLI, use [native packages](RELEASES.md) rather than installing the Cargo example.
 
 ## Use it from Rust
 
@@ -53,6 +50,24 @@ Agents that do not support a control return their own protocol error.
 
 For one-shot jobs, see [bounded text capture for workflow hosts](../docs/WORKFLOW-HOSTS.md).
 This path collects text independently of the live-update subscriber.
+
+<a name="try-it"></a>
+
+## Optional developer example
+
+From this checkout, pass the prompt, executable, and then its normal ACP-mode
+arguments:
+
+```sh
+cargo run --locked --example ask -- 'Explain the layout of this workspace.' /absolute/path/to/agent [agent-args]
+```
+
+Replace `[agent-args]` with arguments supported by your agent, or omit them.
+The example uses the current directory as the workspace, inherits your shell
+environment for your existing login, and does not approve permission requests.
+
+See [supported harnesses and launch commands](../docs/HARNESSES.md), including
+how to verify your installed version or add another ACP adapter.
 
 ## What it owns
 
