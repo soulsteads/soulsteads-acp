@@ -1,5 +1,10 @@
 # Native ACP releases
 
+Choose a published native package when you want the standalone command-line
+bridge. Choose the reviewed crate source when integrating the Rust stdio
+client into your own application. Installing the CLI alone does not start
+the listener, create a profile, or authenticate any agent.
+
 The native packages contain the network-enabled `soulsteads-acp` CLI. Use
 `--version` and `--help` after installation. The CLI provides `serve`,
 `connect`, and `opencode` with a private configuration file. See the
@@ -13,6 +18,19 @@ executables. Run `dpkg-deb -f FILE.deb Depends` before installing. These package
 contain a CLI and license material. They do not create configuration, install
 a service, or launch a listener.
 
+## Download and verify
+
+The published [v0.2.0 release](https://github.com/soulsteads/soulsteads-acp/releases/tag/v0.2.0)
+contains these package names:
+
+| Platform | Native archive | Debian package |
+| --- | --- | --- |
+| Linux x86-64 | `soulsteads-acp-v0.2.0-linux-x86_64.tar.gz` | `soulsteads-acp_0.2.0-1_amd64.deb` |
+| Linux ARM64 | `soulsteads-acp-v0.2.0-linux-aarch64.tar.gz` | `soulsteads-acp_0.2.0-1_arm64.deb` |
+| macOS Intel | `soulsteads-acp-v0.2.0-macos-x86_64.tar.gz` | |
+| macOS Apple silicon | `soulsteads-acp-v0.2.0-macos-arm64.tar.gz` | |
+
+For this release, both Linux architectures require glibc 2.39 or newer.
 Download the matching asset and `SHA256SUMS`. On Linux, verify the selected file
 with `sha256sum --ignore-missing -c SHA256SUMS` from the download directory,
 then extract the archive or install the Debian package through
@@ -21,6 +39,16 @@ then extract the archive or install the Debian package through
 The macOS archives are portable builds without Developer ID signing or
 notarization. The assets include the exact dependency license inventory for the
 default library and network-enabled builds.
+
+## Check your installed CLI
+
+Run `soulsteads-acp --version` and `soulsteads-acp --help` (or the absolute
+path to the extracted binary). For v0.2.0, expect version `0.2.0` and the
+`serve`, `connect` and `opencode` commands. Follow the
+[network guide](NETWORK.md) to prepare a private profile before starting
+a listener.
+
+## Build from source
 
 For a Rust caller, use the library from a reviewed source revision. Its default
 feature set remains the stdio client. To build or install the CLI from that same

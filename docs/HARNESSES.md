@@ -1,5 +1,9 @@
 # ACP harnesses
 
+Pick the executable you already trust and use the launch arguments it
+supports for ACP. The table is a starting point, not an assertion that your
+particular agent has a working login or every optional ACP feature.
+
 Soulsteads ACP is the host, not a model runtime. It accepts a trusted local
 executable and its argument list over ACP v1 stdio. Reuse the harness you
 already run. Nothing is downloaded or installed by the library, and consumers
@@ -41,8 +45,16 @@ The second command checks a real turn and may use model quota. The example
 does not approve ACP permission requests, but the harness can still run with
 its own OS permissions. Use a trusted executable and a disposable workspace.
 
-Treat negotiation, session creation, and a completed model turn as separate
-checks. A provider listed here is not a claim that its current login, model,
+Treat these as three different checks:
+
+| Check | What success tells you |
+| --- | --- |
+| Probe without `--new-session` | Your installed executable negotiated ACP v1. |
+| Probe with `--new-session` | The agent also created a session in the selected workspace. |
+| One captured harmless turn | The agent completed this particular model request. |
+
+A failure in one step should not be treated as proof that the earlier step
+failed. A provider listed here is not a claim that its current login, model,
 or optional methods were verified in your environment.
 
 ## Add another harness
