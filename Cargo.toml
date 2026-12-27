@@ -7,7 +7,7 @@ authors = ["Scott Glover"]
 repository = "https://github.com/soulsteads/soulsteads-acp"
 description = "Run local coding agents over the Agent Client Protocol"
 readme = "README.md"
-exclude = [".github/"]
+exclude = [".github/", "platform/", ".gitmodules"]
 
 [features]
 network = [

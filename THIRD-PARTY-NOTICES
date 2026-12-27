@@ -8,7 +8,7 @@ The CLI's AWS-LC notices include the wrapper, sys crate, and vendored
 BoringSSL, OpenSSL/SSLeay, Fiat, s2n-bignum and Jitter Entropy material.
 The AWS-LC distribution uses the BSD-3-Clause option for Jitter Entropy.
 
-Cargo.toml SHA-256: d59a17103840aea9922c845d37cdf2b00aaeaa6cea973e6f4e9cfd4d3a7f937b
+Cargo.toml SHA-256: aeeb179033f714a9d364dfd8895cf057107414054b0a44003d56d19b37dc9602
 Cargo.lock SHA-256: 2534c64c9dc3c5f9bb1fb9d62f432e899cb3a790744a5ff4ea82155bb2c10e6d
 Distinct crates across both builds: 176
 
