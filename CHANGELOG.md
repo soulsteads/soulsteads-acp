@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- Add a cached root `build.sh` for the default stdio SDK, with an explicitly selected network CLI build and optional local installation.
+- Expand the client, transport and release guides, including a copyable Rust example and eight localized READMEs.
+- Reuse reviewed, pinned Platform release helpers and verify their source snapshots; keep packaged source builds self-contained.
+- Keep the existing runtime protocol, feature defaults and dependency versions unchanged.
+
 ## 0.2.0
 
 [Published release and downloads](https://github.com/soulsteads/soulsteads-acp/releases/tag/v0.2.0) · [Native release guide](docs/RELEASES.md)

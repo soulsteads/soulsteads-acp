@@ -1,4 +1,4 @@
-Soulsteads ACP 0.2.0 - third-party notices
+Soulsteads ACP 0.2.1 - third-party notices
 
 These notices cover the locked normal/build dependency closures of the
 default stdio library and the network-enabled binary for Linux and macOS
@@ -8,8 +8,8 @@ The CLI's AWS-LC notices include the wrapper, sys crate, and vendored
 BoringSSL, OpenSSL/SSLeay, Fiat, s2n-bignum and Jitter Entropy material.
 The AWS-LC distribution uses the BSD-3-Clause option for Jitter Entropy.
 
-Cargo.toml SHA-256: aeeb179033f714a9d364dfd8895cf057107414054b0a44003d56d19b37dc9602
-Cargo.lock SHA-256: 2534c64c9dc3c5f9bb1fb9d62f432e899cb3a790744a5ff4ea82155bb2c10e6d
+Cargo.toml SHA-256: fb1530c970df5bf25c6d5b2e091b72b7136024b5a873506a56a5fa3dc4edf2d7
+Cargo.lock SHA-256: 450deafa63aa59c4b75ef94fec7d92df4e378add979feb019175ffbdf5b6e88e
 Distinct crates across both builds: 176
 
 DEPENDENCY INDEX
