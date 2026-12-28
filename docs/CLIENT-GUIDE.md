@@ -22,6 +22,20 @@ The default client communicates with a trusted local ACP executable over stdio. 
 
 For the separate network-enabled CLI, use [native packages](RELEASES.md) rather than installing the Cargo example.
 
+To build a reviewed local source checkout (rather than fetch a dependency):
+
+```bash
+./build.sh
+./build.sh --install-dir ./packages
+# Optional native network CLI, instead of the SDK artifact
+./build.sh --network --install-dir "$HOME/.soulsteads/bin"
+```
+
+The default build keeps networking disabled. The optional install requires
+Python 3 and copies a packaged, versioned source `.crate` for local use, not a
+standalone library binary. The explicit network mode builds and copies only
+the CLI. Each command retains Cargo's cache; nothing is published or started.
+
 ## Use it from Rust
 
 Save this ordinary Rust program as `src/main.rs` in your application:
