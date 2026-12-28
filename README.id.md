@@ -17,7 +17,11 @@ Soulsteads ACP adalah pustaka klien Rust untuk Agent Client Protocol (ACP). Buat
 
 [Tambahkan SDK yang dirilis ke proyek Cargo Anda](docs/CLIENT-GUIDE.md#install-the-sdk), lalu konfigurasikan agen kompatibel ACP yang benar-benar akan digunakan aplikasi Anda. Tidak perlu menjalankan contoh terminal atau layanan lain terlebih dahulu. Untuk CLI jaringan yang terpisah, [instal rilis native ACP](docs/RELEASES.md) dan [konfigurasikan klien dan listener](docs/NETWORK.md).
 
-**Kompatibilitas Linux:** Ubuntu x86-64 dan ARM64 lulus uji dasar paket native v0.2.1. Installer suite v0.2.0 lulus pengujian di Arch x86-64; executable Linux v0.2.1 juga menampilkan versinya di Arch. Omarchy diperkirakan berfungsi dengan prasyarat yang sama (glibc 2.39+, Bash, curl, tar, coreutils, dan sertifikat CA), tetapi belum diuji secara terpisah. Perintah suite hanya menginstal CLI ACP opsional pada versi stabil yang dipatok; tidak memulai layanan atau menerbitkan crate.
+**Kompatibilitas Linux**
+
+- **Teruji:** Ubuntu x86-64 dan ARM64: uji paket v0.2.1 lulus. Arch x86-64: instalasi v0.2.0 dan pemeriksaan versi v0.2.1 lulus.
+- **Prasyarat:** glibc 2.39+, Bash, curl, tar, coreutils, dan sertifikat CA. Omarchy diperkirakan berfungsi, tetapi belum diuji secara terpisah.
+- **Instalasi:** Hanya CLI ACP opsional versi stabil yang dipatok. Tidak memulai layanan atau menerbitkan crate.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads/main/install.sh | bash -s -- acp

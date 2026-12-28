@@ -17,7 +17,11 @@ Soulsteads ACP は Agent Client Protocol (ACP) 向けの Rust クライアント
 
 [公開済み SDK を Cargo プロジェクトに追加](docs/CLIENT-GUIDE.md#install-the-sdk)し、アプリが実際に使う ACP 対応エージェントを設定します。端末サンプルや別のサービスを先に動かす必要はありません。独立したネットワーク CLI を使う場合は、[ACP のネイティブリリースをインストール](docs/RELEASES.md)し、[クライアントとリスナーを設定](docs/NETWORK.md)してください。
 
-**Linux の互換性:** Ubuntu x86-64 と ARM64 で v0.2.1 のネイティブパッケージの動作確認に合格しています。Arch x86-64 では v0.2.0 のスイートインストーラーを確認し、v0.2.1 の Linux 実行ファイルもバージョンを表示できました。Omarchy も同じ前提条件（glibc 2.39 以上、Bash、curl、tar、coreutils、CA 証明書）を満たせば動作する見込みですが、個別の検証は行っていません。スイートのコマンドは固定された安定版の 任意の ACP CLI のみをインストールし、サービスの起動や crate の公開は行いません。
+**Linux の互換性**
+
+- **検証済み:** Ubuntu x86-64 および ARM64 で v0.2.1 のパッケージテストに合格。Arch x86-64 で v0.2.0 のインストールと v0.2.1 のバージョン表示を確認済み。
+- **動作要件:** glibc 2.39 以上、Bash、curl、tar、coreutils、CA 証明書。Omarchy でも動作する見込みですが、個別には未検証です。
+- **インストール対象:** 固定された安定版の任意の ACP CLIのみ。サービスの起動や crate の公開は行いません。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads/main/install.sh | bash -s -- acp
