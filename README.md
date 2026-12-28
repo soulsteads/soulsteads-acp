@@ -12,6 +12,12 @@ Soulsteads ACP is a Rust client library for the Agent Client Protocol (ACP). Bui
 
 [Add the released SDK to your Cargo project](docs/CLIENT-GUIDE.md#install-the-sdk), then configure the ACP-capable agent your app will actually use. No terminal example or other service needs to run first. For the separate network CLI, [install a native ACP release](docs/RELEASES.md) and [configure your client and listener](docs/NETWORK.md).
 
+**Linux compatibility:** Ubuntu x86-64 and ARM64 passed the v0.2.1 native package smoke tests. Arch x86-64 passed the v0.2.0 suite installer; the v0.2.1 Linux executables also reported their versions on Arch. Omarchy is expected to work with the same prerequisites (glibc 2.39+, Bash, curl, tar, coreutils and CA certificates), but was not tested separately. The suite command installs the optional ACP CLI only, using its stable pinned release; it does not start services or publish a crate.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads/main/install.sh | bash -s -- acp
+```
+
 ## What you can build
 
 **An “Explain this project” action in an editor.** Start an installed coding agent in the open project and show its progress beside the files the user is reading. The editor doesn’t have to build its own model picker or manage the agent’s sign-in.
