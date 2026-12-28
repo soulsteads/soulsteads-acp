@@ -35,3 +35,13 @@ bundle, independent manifest pin and tests in the same reviewed commit.
 A source archive, crate or installed release does not initialize the
 submodule. It retains the generated build inputs and existing offline
 product verification; no runtime or package-consumer fetch is required.
+
+## Developer build helper
+
+The `soulsteads-build/` snapshot uses a separate reviewed Platform component
+pin, `cc6410ff3541553e01b439a13b464e6fe24d865a`. It contains only the shared
+Bash build contract, Python artifact installer and component manifest. The
+existing runtime Platform Gitlink and bundle remain unchanged. The source
+verifier checks the fixed companion checksum and all three snapshot files.
+The root `build.sh` works from the tracked source archive without fetching
+Platform or initializing a submodule; Cargo may fetch its locked dependencies.
