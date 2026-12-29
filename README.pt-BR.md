@@ -4,7 +4,7 @@
 
 Esta é a tradução em português (Brasil) do [README em inglês](README.md), que é a versão de referência.
 
-<!-- English source: README.md at 0b54c4ce75f2bae7c5b2d079c17fa5db02a5c6ff (blob d68c4d307fb9fcebd7a06a3c3f1a1fe87e64f2c8). -->
+<!-- English source: README.md at 0b54c4ce75f2 (blob d68c4d307fb9). -->
 
 **Integre agentes de programação existentes ao seu aplicativo Rust.**
 
@@ -24,7 +24,7 @@ Soulsteads ACP é uma biblioteca cliente Rust para o Agent Client Protocol (ACP)
 - **Instalação:** Apenas a versão estável fixada da CLI opcional do ACP. Não inicia serviços nem publica crates.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads/main/install.sh | bash -s -- acp
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-acp/main/install.sh | bash
 ```
 
 <a name="what-you-can-build"></a>

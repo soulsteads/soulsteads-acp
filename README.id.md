@@ -4,7 +4,7 @@
 
 Dokumen ini merupakan terjemahan Bahasa Indonesia dari [README bahasa Inggris](README.md), yang menjadi rujukan utama.
 
-<!-- English source: README.md at 0b54c4ce75f2bae7c5b2d079c17fa5db02a5c6ff (blob d68c4d307fb9fcebd7a06a3c3f1a1fe87e64f2c8). -->
+<!-- English source: README.md at 0b54c4ce75f2 (blob d68c4d307fb9). -->
 
 **Integrasikan agen pemrograman yang sudah ada ke aplikasi Rust Anda.**
 
@@ -24,7 +24,7 @@ Soulsteads ACP adalah pustaka klien Rust untuk Agent Client Protocol (ACP). Buat
 - **Instalasi:** Hanya CLI ACP opsional versi stabil yang dipatok. Tidak memulai layanan atau menerbitkan crate.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads/main/install.sh | bash -s -- acp
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-acp/main/install.sh | bash
 ```
 
 <a name="what-you-can-build"></a>

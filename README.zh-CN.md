@@ -4,7 +4,7 @@
 
 本文是 [英文 README](README.md) 的简体中文译本。以英文版本为准。
 
-<!-- English source: README.md at 0b54c4ce75f2bae7c5b2d079c17fa5db02a5c6ff (blob d68c4d307fb9fcebd7a06a3c3f1a1fe87e64f2c8). -->
+<!-- English source: README.md at 0b54c4ce75f2 (blob d68c4d307fb9). -->
 
 **将现有编程智能体集成到你的 Rust 应用。**
 
@@ -24,7 +24,7 @@ Soulsteads ACP 是 Agent Client Protocol（ACP）的 Rust 客户端库。无需�
 - **安装内容:** 仅安装固定稳定版本的可选 ACP CLI。不会启动服务或发布 crate。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads/main/install.sh | bash -s -- acp
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-acp/main/install.sh | bash
 ```
 
 <a name="what-you-can-build"></a>

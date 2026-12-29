@@ -3,18 +3,18 @@
 This source bundle provides the shared pure Python release and ELF
 projection helpers. It is not a Rust dependency and contains no runtime
 fetch. The vendored files are exact committed public source from
-[Platform ea2e08ec](https://github.com/soulsteads/soulsteads-platform/tree/ea2e08ec4a86508fa34d7a32b639c0ee8504b59a),
+[Platform ea2e08ec](https://github.com/soulsteads/soulsteads-platform/tree/ea2e08ec4a86),
 under Apache-2.0 (see the repository LICENSE and the preserved
 soulsteads-platform.NOTICE beside the verified bundle).
 
 The exact reviewed manifest SHA-256 is
-1772100048a0da75c0a3257b41cf505bb62a2e31a5c0b190460bb51e3805b078.
+1772100048a0….
 The scripts verify the independent pin and both selected component hashes
 before using the fixed local helper filenames. Existing native artifact
 policy and qualification remain product-owned.
 
 For a reviewed pin update, use the immutable
-[Platform exporter ea2e08ec](https://github.com/soulsteads/soulsteads-platform/blob/ea2e08ec4a86508fa34d7a32b639c0ee8504b59a/tooling/component_bundle.py)
+[Platform exporter ea2e08ec](https://github.com/soulsteads/soulsteads-platform/blob/ea2e08ec4a86/tooling/component_bundle.py)
 from a trusted local checkout, selecting python-release and
 python-elf-projection in a new output directory. Independently review the
 source commit, generated manifest pin and component identities. Update
@@ -39,9 +39,11 @@ product verification; no runtime or package-consumer fetch is required.
 ## Developer build helper
 
 The `soulsteads-build/` snapshot uses a separate reviewed Platform component
-pin, `cc6410ff3541553e01b439a13b464e6fe24d865a`. It contains only the shared
+pin, `cc6410ff3541`. It contains only the shared
 Bash build contract, Python artifact installer and component manifest. The
 existing runtime Platform Gitlink and bundle remain unchanged. The source
 verifier checks the fixed companion checksum and all three snapshot files.
 The root `build.sh` works from the tracked source archive without fetching
 Platform or initializing a submodule; Cargo may fetch its locked dependencies.
+
+[Full verification digests](../verification-digests.tsv) are indexed by the prefixes shown here.
