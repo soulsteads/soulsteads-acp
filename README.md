@@ -22,6 +22,8 @@ Soulsteads ACP is a Rust client library for the Agent Client Protocol (ACP). Bui
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-acp/main/install.sh | bash
 ```
 
+Run the same command to upgrade a verified `v0.2.0` installation to `v0.2.1`.
+
 ## What you can build
 
 **An “Explain this project” action in an editor.** Start an installed coding agent in the open project and show its progress beside the files the user is reading. The editor doesn’t have to build its own model picker or manage the agent’s sign-in.
