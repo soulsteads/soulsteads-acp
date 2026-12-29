@@ -1,5 +1,7 @@
 # Native ACP releases
 
+Automatic CI qualifies Linux. Run the release workflow manually to qualify macOS and Linux together and assemble the complete four-platform release assets. A PR package run is not a full release stage.
+
 Choose a published native package when you want the standalone command-line
 bridge. Choose the reviewed crate source when integrating the Rust stdio
 client into your own application. Installing the CLI alone does not start
