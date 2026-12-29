@@ -4,7 +4,7 @@
 
 Это русский перевод [английского README](README.md), который остаётся исходной версией.
 
-<!-- English source: README.md at 0b54c4ce75f2bae7c5b2d079c17fa5db02a5c6ff (blob d68c4d307fb9fcebd7a06a3c3f1a1fe87e64f2c8). -->
+<!-- English source: README.md at 0b54c4ce75f2 (blob d68c4d307fb9). -->
 
 **Интегрируйте существующих агентов программирования в приложение Rust.**
 
@@ -24,7 +24,7 @@ Soulsteads ACP — клиентская Rust-библиотека для Agent C
 - **Установка:** Только фиксированная стабильная версия необязательного ACP CLI. Службы не запускаются, crate не публикуется.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads/main/install.sh | bash -s -- acp
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-acp/main/install.sh | bash
 ```
 
 <a name="what-you-can-build"></a>

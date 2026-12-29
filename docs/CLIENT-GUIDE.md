@@ -12,9 +12,11 @@ result, use [Workflow hosts](WORKFLOW-HOSTS.md).
 
 Add the Git commit for the [v0.2.0 release](https://github.com/soulsteads/soulsteads-acp/releases/tag/v0.2.0) to your application's `Cargo.toml`:
 
+Replace `REVIEWED_COMMIT_ID` with the exact revision from your reviewed checkout.
+
 ```toml
 [dependencies]
-soulsteads-acp = { git = "https://github.com/soulsteads/soulsteads-acp", rev = "86a6661872c51655faf86e1ea4b86ce2597ac87a" }
+soulsteads-acp = { git = "https://github.com/soulsteads/soulsteads-acp", rev = "REVIEWED_COMMIT_ID" }
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
