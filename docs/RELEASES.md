@@ -1,5 +1,10 @@
 # Native ACP releases
 
+Run the PR preflight for routine changes. To qualify all four native release
+platforms together and collect their assets, dispatch the release workflow on
+the tested main revision. A published release triggers read-only asset
+verification separately.
+
 Choose a published native package when you want the standalone command-line
 bridge. Choose the reviewed crate source when integrating the Rust stdio
 client into your own application. Installing the CLI alone does not start
