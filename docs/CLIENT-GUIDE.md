@@ -10,7 +10,7 @@ result, use [Workflow hosts](WORKFLOW-HOSTS.md).
 
 ## Install the SDK
 
-Add the Git commit for the [v0.2.0 release](https://github.com/soulsteads/soulsteads-acp/releases/tag/v0.2.0) to your application's `Cargo.toml`:
+Add the Git commit for the [v0.2.1 release](https://github.com/soulsteads/soulsteads-acp/releases/tag/v0.2.1) to your application's `Cargo.toml`:
 
 Replace `REVIEWED_COMMIT_ID` with the exact revision from your reviewed checkout.
 
@@ -20,7 +20,7 @@ soulsteads-acp = { git = "https://github.com/soulsteads/soulsteads-acp", rev = "
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
-The default client communicates with a trusted local ACP executable over stdio. Keep the selected executable, its ACP arguments, and your app's working directory in your own application configuration. The SDK does not install an agent, start a listener, or manage its login. Use [the release's terminal launch guidance](https://github.com/soulsteads/soulsteads-acp/tree/v0.2.0) for the pinned release; features described on main may not have shipped yet.
+The default client communicates with a trusted local ACP executable over stdio. Keep the selected executable, its ACP arguments, and your app's working directory in your own application configuration. The SDK does not install an agent, start a listener, or manage its login. Use [the release's terminal launch guidance](https://github.com/soulsteads/soulsteads-acp/tree/v0.2.1) for the pinned release; features described on main may not have shipped yet.
 
 For the separate network-enabled CLI, use [native packages](RELEASES.md) rather than installing the Cargo example.
 

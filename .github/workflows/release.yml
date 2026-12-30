@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   package:
-    if: github.event_name != 'release'
+    if: github.event_name == 'workflow_dispatch'
     name: Native ACP package (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
@@ -60,11 +60,9 @@ jobs:
           actual=$(git rev-parse HEAD)
           printf 'Checked out %s tree %s on %s %s\n' "$actual" "$(git rev-parse 'HEAD^{tree}')" "$(uname -s)" "$(uname -m)"
           [[ "$actual" == "$GITHUB_SHA" && "$(uname -s)" == "$KERNEL" && "$(uname -m)" == "$MACHINE" ]]
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            [[ "$GITHUB_REF" == refs/heads/main && "$EXPECTED_SHA" == "$actual" ]]
-            public_main=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
-            [[ "$public_main" == "$actual" ]]
-          fi
+          [[ "$GITHUB_REF" == refs/heads/main && "$EXPECTED_SHA" == "$actual" ]]
+          public_main=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          [[ "$public_main" == "$actual" ]]
           shasum -a 256 -c THIRD-PARTY-NOTICES.sha256
           for file in Cargo.toml Cargo.lock; do
             digest=$(shasum -a 256 "$file" | cut -d ' ' -f1)
@@ -136,7 +134,7 @@ jobs:
           retention-days: 7
 
   collect:
-    if: github.event_name != 'release'
+    if: github.event_name == 'workflow_dispatch'
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 8
