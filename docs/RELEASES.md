@@ -25,15 +25,15 @@ a service, or launch a listener.
 
 ## Download and verify
 
-The published [v0.2.0 release](https://github.com/soulsteads/soulsteads-acp/releases/tag/v0.2.0)
+The published [v0.2.1 release](https://github.com/soulsteads/soulsteads-acp/releases/tag/v0.2.1)
 contains these package names:
 
 | Platform | Native archive | Debian package |
 | --- | --- | --- |
-| Linux x86-64 | `soulsteads-acp-v0.2.0-linux-x86_64.tar.gz` | `soulsteads-acp_0.2.0-1_amd64.deb` |
-| Linux ARM64 | `soulsteads-acp-v0.2.0-linux-aarch64.tar.gz` | `soulsteads-acp_0.2.0-1_arm64.deb` |
-| macOS Intel | `soulsteads-acp-v0.2.0-macos-x86_64.tar.gz` | |
-| macOS Apple silicon | `soulsteads-acp-v0.2.0-macos-arm64.tar.gz` | |
+| Linux x86-64 | `soulsteads-acp-v0.2.1-linux-x86_64.tar.gz` | `soulsteads-acp_0.2.1-1_amd64.deb` |
+| Linux ARM64 | `soulsteads-acp-v0.2.1-linux-aarch64.tar.gz` | `soulsteads-acp_0.2.1-1_arm64.deb` |
+| macOS Intel | `soulsteads-acp-v0.2.1-macos-x86_64.tar.gz` | |
+| macOS Apple silicon | `soulsteads-acp-v0.2.1-macos-arm64.tar.gz` | |
 
 For this release, both Linux architectures require glibc 2.39 or newer.
 Download the matching asset and `SHA256SUMS`. On Linux, verify the selected file
@@ -48,7 +48,7 @@ default library and network-enabled builds.
 ## Check your installed CLI
 
 Run `soulsteads-acp --version` and `soulsteads-acp --help` (or the absolute
-path to the extracted binary). For v0.2.0, expect version `0.2.0` and the
+path to the extracted binary). For v0.2.1, expect version `0.2.1` and the
 `serve`, `connect` and `opencode` commands. Follow the
 [network guide](NETWORK.md) to prepare a private profile before starting
 a listener.
