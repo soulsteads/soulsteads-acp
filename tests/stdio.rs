@@ -1,6 +1,8 @@
 //! Exercise the public crate against a real child and independent JSON fixtures.
 use serde_json::{Value, json};
-use soulsteads_acp::{Client, Error, Launch, Permissions, TextMode, protocol::*};
+use soulsteads_acp::{
+    Client, Error, Launch, PermissionDecision, Permissions, TextMode, protocol::*,
+};
 use std::{
     io::{BufRead, Write},
     time::Duration,
@@ -141,7 +143,10 @@ fn fixture(case: &str) {
                 send(
                     json!({"jsonrpc":"2.0","method":"session/request_permission","id":"permission","params":{
                         "sessionId":session, "toolCall":{"toolCallId":"fixture-tool"},
-                        "options":[{"optionId":"yes","kind":"allow_once","name":"Allow fixture tool"}]
+                        "options":[{"optionId":"never","kind":"reject_always","name":"Never"},
+                                   {"optionId":"negative","kind":"reject_once","name":"No"},
+                                   {"optionId":"yes","kind":"allow_once","name":"Allow fixture tool"},
+                                   {"optionId":"always","kind":"allow_always","name":"Always"}]
                     }}),
                 );
             }
@@ -155,6 +160,9 @@ fn fixture(case: &str) {
                 }
                 let text = match v["result"]["outcome"]["outcome"].as_str() {
                     Some("selected") if v["result"]["outcome"]["optionId"] == "yes" => "selected",
+                    Some("selected") if v["result"]["outcome"]["optionId"] == "negative" => {
+                        "denied"
+                    }
                     Some("cancelled") => "cancelled",
                     _ => panic!("unexpected permission outcome {v}"),
                 };
@@ -211,6 +219,21 @@ async fn main() {
         return fixture(&case);
     }
     verify_permission(None, "cancelled").await;
+    for (choice, expected) in [
+        (PermissionDecision::ApproveOnce, "selected"),
+        (PermissionDecision::DenyOnce, "denied"),
+        (PermissionDecision::Cancel, "cancelled"),
+    ] {
+        verify_permission(
+            Some(Permissions::once(move |request| async move {
+                assert_eq!(request.options.len(), 2);
+                assert_eq!(request.tool_call.tool_call_id.0.as_ref(), "fixture-tool");
+                choice
+            })),
+            expected,
+        )
+        .await;
+    }
     verify_permission(
         Some(Permissions::new(|_| async {
             Some(PermissionOptionId::new("yes"))

@@ -1,6 +1,10 @@
 //! The process boundary admits only ACP v1 traffic for its own session.
 use super::commands::{self, Catalog};
 use super::json::{Value, parse};
+use crate::{
+    permissions::{OnceOptions, valid_ids},
+    protocol::PermissionOptionKind,
+};
 use serde_json::json;
 
 // Generated fields are ordinary typed JSON. Retained wire values are
@@ -57,10 +61,83 @@ struct Pending {
     mode: Option<(String, u64)>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PermissionPolicy {
+    Interactive { allow: bool },
+    Unattended,
+}
+
 struct Approval {
     id: Value,
-    options: HashSet<String>,
+    native_ids: HashMap<String, String>,
     deadline: Instant,
+}
+
+const APPROVE: &str = "allow-once";
+const DENY: &str = "reject-once";
+
+#[derive(Default)]
+struct Offer {
+    choices: Vec<Value>,
+    native_ids: HashMap<String, String>,
+}
+
+impl Offer {
+    fn build(params: &Value, choices: &[Value], managed: bool, allow: bool) -> Option<Self> {
+        use PermissionOptionKind::*;
+        let tool = &params["toolCall"];
+        if tool["toolCallId"].as_str()?.trim().is_empty() {
+            return None;
+        }
+        let options = choices
+            .iter()
+            .map(|o| {
+                let kind = match o["kind"].as_str()? {
+                    "allow_once" => AllowOnce,
+                    "reject_once" => RejectOnce,
+                    "allow_always" => AllowAlways,
+                    "reject_always" => RejectAlways,
+                    _ => return None,
+                };
+                Some((option_id(&o["optionId"])?, kind))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if !valid_ids(options.iter().map(|&(id, _)| id)) {
+            return None;
+        }
+
+        let mut offer = Self::default();
+        // Pi uses this callback for named menu entries, even a single
+        // entry. Preserve the exact choices and never invent a default.
+        if !managed || tool["rawInput"]["method"] == "select" {
+            for (choice, (id, kind)) in choices.iter().zip(options) {
+                if kind == RejectOnce || (allow && kind == AllowOnce) {
+                    offer.native_ids.insert(id.into(), id.into());
+                    offer.choices.push(choice.clone());
+                }
+            }
+            return (!offer.choices.is_empty()).then_some(offer);
+        }
+
+        let once = OnceOptions::parse(options.into_iter())?;
+        if allow && let Some(id) = once.allow {
+            offer
+                .choices
+                .push(wire!({"optionId":APPROVE,"kind":"allow_once","name":"Approve once"}));
+            offer.native_ids.insert(APPROVE.into(), id);
+        }
+        // A harness without reject_once receives ACP cancellation for denial.
+        if let Some(id) = once.reject {
+            offer.native_ids.insert(DENY.into(), id);
+        }
+        if offer.native_ids.is_empty() {
+            return None;
+        }
+        offer
+            .choices
+            .push(wire!({"optionId":DENY,"kind":"reject_once","name":"Deny once"}));
+        Some(offer)
+    }
 }
 
 pub(super) enum Route {
@@ -124,7 +201,7 @@ pub(super) struct Session {
     load: bool,
     resume: bool,
     attaching: Option<(String, String)>,
-    pub(super) initial_backend: Option<String>,
+    pub(super) backend: Option<String>,
     pub(super) choices: HashSet<String>,
     pub(super) image: bool,
     pending: HashMap<Id, Pending>,
@@ -132,7 +209,7 @@ pub(super) struct Session {
     // A routed connection has one public session ID across native sessions.
     public: Option<String>,
     settings: Option<Value>,
-    approval_ids: HashSet<Id>,
+    legacy_approval_ids: HashSet<Id>,
     approvals: HashMap<Id, Approval>,
     session: Option<String>,
     controls: SessionControls,
@@ -321,7 +398,7 @@ impl Session {
                     else {
                         return reject(-32602, "Unknown or unavailable backend");
                     };
-                    self.initial_backend = Some(name.to_owned());
+                    self.backend = Some(name.to_owned());
                 }
                 value["params"] = wire!({
                     "protocolVersion":1,
@@ -711,7 +788,7 @@ impl Session {
     pub(super) fn child(
         &mut self,
         input: &str,
-        allow_approval: bool,
+        policy: PermissionPolicy,
         controls: &Controls,
     ) -> Result<Vec<Route>> {
         let mut value = parse(input).map_err(|_| NetworkError::Protocol)?;
@@ -726,12 +803,7 @@ impl Session {
                 return Err(NetworkError::Protocol);
             }
             if let Some(raw_id) = value.get("id") {
-                return Ok(vec![self.child_request(
-                    method,
-                    raw_id,
-                    &value,
-                    allow_approval,
-                )?]);
+                return Ok(vec![self.child_request(method, raw_id, &value, policy)?]);
             }
             if method != "session/update" {
                 return Ok(Vec::new());
@@ -804,7 +876,7 @@ impl Session {
                 if let Some(meta) = result.get_mut("_meta").and_then(Value::as_object_mut) {
                     meta.remove("connectionId");
                 }
-                if let Some(name) = &self.initial_backend {
+                if let Some(name) = &self.backend {
                     let meta = result
                         .entry("_meta".to_owned())
                         .or_insert_with(|| wire!({}));
@@ -965,7 +1037,7 @@ impl Session {
         method: &str,
         raw_id: &Value,
         value: &Value,
-        allow: bool,
+        policy: PermissionPolicy,
     ) -> Result<Route> {
         let key = id(raw_id).ok_or(NetworkError::Protocol)?;
         if method != "session/request_permission" {
@@ -975,35 +1047,57 @@ impl Session {
                 "Client capability unavailable",
             )));
         }
-        if self.approval_ids.len() >= MAX_IDS || !self.approval_ids.insert(key.clone()) {
+        // Named backends may recycle native IDs after a response. Public
+        // UUIDs are fresh. Legacy clients echo the native ID, so it must
+        // stay unique for their entire connection.
+        if self.public.is_some() {
+            if self
+                .approvals
+                .values()
+                .any(|approval| approval.id == *raw_id)
+            {
+                return Err(NetworkError::Protocol);
+            }
+        } else if self.legacy_approval_ids.len() >= MAX_IDS
+            || !self.legacy_approval_ids.insert(key.clone())
+        {
             return Err(NetworkError::Protocol);
         }
         if !self.matches_session(value) || self.cancelled || !self.pending(Kind::Prompt) {
             return Ok(Route::Child(cancelled(raw_id)));
         }
-        let choices = value["params"]["options"]
-            .as_array()
-            .ok_or(NetworkError::Protocol)?;
+        let Some(choices) = value["params"]["options"].as_array() else {
+            return Ok(Route::Child(cancelled(raw_id)));
+        };
         if choices.len() > MAX_APPROVALS || self.approvals.len() >= MAX_APPROVALS {
             return Err(NetworkError::Protocol);
         }
-        let mut allowed = HashSet::new();
-        let mut offered = Vec::new();
-        for option in choices {
-            if let Some(option_id) = option_id(&option["optionId"])
-                && (option["kind"] == "reject_once" || (allow && option["kind"] == "allow_once"))
-            {
-                if !allowed.insert(option_id.to_owned()) {
-                    return Err(NetworkError::Protocol);
-                }
-                offered.push(option.clone());
-            }
-        }
-        if allowed.is_empty() {
+        let allow = matches!(policy, PermissionPolicy::Interactive { allow: true });
+        let Some(offer) = Offer::build(&value["params"], choices, self.public.is_some(), allow)
+        else {
             return Ok(Route::Child(cancelled(raw_id)));
+        };
+        if matches!(policy, PermissionPolicy::Unattended) {
+            // No human is on this channel. Only an explicit, unambiguous
+            // one-time rejection can be sent in place of cancellation.
+            return Ok(Route::Child(match offer.choices.as_slice() {
+                [reject] if reject["kind"] == "reject_once" => {
+                    let native =
+                        &offer.native_ids[reject["optionId"].as_str().expect("validated ID")];
+                    permission(raw_id, wire!({"outcome":"selected","optionId":native}))
+                }
+                _ => cancelled(raw_id),
+            }));
         }
         let mut request = value.clone();
-        request["params"]["options"] = Value::Array(offered);
+        request["params"]["options"] = Value::Array(offer.choices);
+        if let Some(name) = &self.backend {
+            let meta = &mut request["params"]["_meta"];
+            if !matches!(meta, Value::Null | Value::Object(_)) {
+                return Ok(Route::Child(cancelled(raw_id)));
+            }
+            meta["soulsteads-acp/backend"] = wire!(name);
+        }
         // Child request IDs are local to each process. Never let an old
         // decision authorize a different process that reused the ID.
         let key = if self.public.is_some() {
@@ -1017,7 +1111,7 @@ impl Session {
             key,
             Approval {
                 id: raw_id.clone(),
-                options: allowed,
+                native_ids: offer.native_ids,
                 deadline: Instant::now() + APPROVAL_TIMEOUT,
             },
         );
@@ -1029,14 +1123,16 @@ impl Session {
             return Route::Ignore;
         };
         let outcome = &value["result"]["outcome"];
-        if outcome["outcome"] == "selected"
+        if !self.cancelled
+            && outcome["outcome"] == "selected"
             && Instant::now() < approval.deadline
-            && option_id(&outcome["optionId"])
-                .is_some_and(|choice| approval.options.contains(choice))
+            && let Some(native) = outcome["optionId"]
+                .as_str()
+                .and_then(|choice| approval.native_ids.get(choice))
         {
             return Route::Child(permission(
                 &approval.id,
-                wire!({"outcome":"selected","optionId":outcome["optionId"].as_str()}),
+                wire!({"outcome":"selected","optionId":native}),
             ));
         }
         Route::Child(cancelled(&approval.id))

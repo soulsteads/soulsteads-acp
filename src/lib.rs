@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod capture;
+mod permissions;
+pub use permissions::{PermissionDecision, Permissions};
 #[cfg(all(feature = "network", unix))]
 pub mod network;
 #[cfg(all(feature = "network", not(unix)))]
@@ -13,7 +15,6 @@ pub use capture::TextMode;
 use agent_client_protocol::schema::ProtocolVersion;
 pub use agent_client_protocol::schema::v1 as protocol;
 use agent_client_protocol::{Agent, ConnectionTo, UntypedMessage};
-use futures::future::BoxFuture;
 use protocol::*;
 use serde_json::Value;
 use std::{
@@ -106,25 +107,6 @@ impl From<agent_client_protocol::Error> for Error {
 pub struct Update {
     pub session_id: SessionId,
     pub update: Value,
-}
-
-/// Only an offered option ID can be selected. Returning `None` cancels the
-/// permission request. Without a handler the default is to cancel.
-#[derive(Clone)]
-pub struct Permissions(Arc<PermissionHandler>);
-
-type PermissionHandler = dyn Fn(RequestPermissionRequest) -> BoxFuture<'static, Option<PermissionOptionId>>
-    + Send
-    + Sync;
-
-impl Permissions {
-    pub fn new<F, Fut>(handler: F) -> Self
-    where
-        F: Fn(RequestPermissionRequest) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Option<PermissionOptionId>> + Send + 'static,
-    {
-        Self(Arc::new(move |request| Box::pin(handler(request))))
-    }
 }
 
 pub struct Client {
@@ -242,6 +224,7 @@ impl Client {
                     let mut decision = None;
                     if let (Some(permissions), Some(cancel)) = (&permissions, &mut cancellation)
                         && !*cancel.borrow()
+                        && permissions::valid_ids(request.options.iter().map(|o| o.option_id.0.as_ref()))
                     {
                         let options = request.options.iter().map(|o| o.option_id.clone()).collect::<Vec<_>>();
                         // Do not detach the caller's approval future. Discard

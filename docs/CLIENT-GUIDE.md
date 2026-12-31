@@ -110,6 +110,31 @@ environment for your existing login, and does not approve permission requests.
 See [supported harnesses and launch commands](../docs/HARNESSES.md), including
 how to verify your installed version or add another ACP adapter.
 
+## Review permissions
+
+Use `Permissions::once` with `Client::connect` or `NetworkClient::connect`
+to handle tool approvals across harnesses. Inspect the request in a trusted
+review UI. Return `PermissionDecision::ApproveOnce` for an explicit grant,
+`DenyOnce` to refuse the operation or `Cancel` to dismiss the request.
+For example, a read-only reviewer can explicitly decline every request.
+
+```rust
+use soulsteads_acp::{Client, Launch, PermissionDecision, Permissions};
+
+async fn reviewer(launch: Launch) -> Result<Client, soulsteads_acp::Error> {
+    let permissions = Permissions::once(|_request| async {
+        PermissionDecision::DenyOnce
+    });
+    Client::connect(launch, Some(permissions)).await
+}
+```
+
+The SDK matches the decision to the offered ACP kind. An unavailable
+choice, ambiguous request, selection menu or timeout results in cancellation.
+Omitting the handler also cancels requests. Use `Permissions::new` for a
+client that needs to display and return exact option IDs for custom menus.
+A handler can decide only on operations the harness submits for approval.
+
 ## What it owns
 
 - Starts a direct subprocess, negotiates ACP v1, and bounds stdio frames.

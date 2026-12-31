@@ -65,10 +65,30 @@ def fixture():
                     Path("peer-started").touch()
                 continue
             if text.endswith("approval"):
-                options = [dict(optionId="yes", kind="allow_once", name="Allow"),
-                           dict(optionId="no", kind="reject_once", name="Reject")]
+                # IDs, labels and order vary independently of the ACP kind.
+                options = [
+                    dict(optionId="always", kind="allow_always", name="Yes"),
+                    dict(optionId="allow-once", kind="reject_once", name="No"),
+                    dict(optionId="never", kind="reject_always", name="No"),
+                    dict(optionId="native-yes", kind="allow_once", name="Yes"),
+                ]
+                tool = dict(toolCallId="t", title="Example", kind="execute",
+                            rawInput=dict(command="echo example"))
+                if text == "duplicate approval":
+                    options[0]["optionId"] = "native-yes"
+                elif text == "ambiguous approval":
+                    options[0]["kind"] = "allow_once"
+                elif text == "unknown approval":
+                    options[0]["kind"] = "maybe"
+                elif text == "allow-only approval":
+                    options = options[-1:]
+                elif text == "select approval":
+                    tool.update(kind="other", rawInput=dict(method="select"))
+                    options = [dict(optionId=f"choice-{n}", kind="allow_once", name=label)
+                               for n, label in enumerate(["First", "Second"])]
                 emit(id=42, method="session/request_permission",
-                     params=dict(sessionId=sid, options=options, toolCall=dict(toolCallId="t")))
+                     params=dict(sessionId=sid, options=options, toolCall=tool,
+                                 _meta={"soulsteads-acp/backend": "spoof", "example": True}))
             else:
                 finish(f"{name} {count} {text}")
         elif method == "session/cancel":
@@ -76,7 +96,14 @@ def fixture():
             emit(id=turn, result=dict(stopReason="cancelled"))
         else:
             assert not method and request["id"] == 42
-            finish(request["result"]["outcome"].get("optionId", "denied"))
+            outcome = request["result"]["outcome"]
+            if outcome == dict(outcome="cancelled"):
+                finish("cancelled")
+            else:
+                assert outcome["outcome"] == "selected"
+                selected = outcome["optionId"]
+                assert any(o["optionId"] == selected for o in options)
+                finish({"allow-once": "denied", "native-yes": "approved"}.get(selected, selected))
     Path(f"{name}.closed").touch()
 
 
@@ -164,19 +191,51 @@ def exercise(child, workspace, first="alpha"):
     prompt(22, "/handoff " + other, error=True)
     prompt(23, "/backend alpha")
     assert "/mode" in prompt(24, "/help")
-    prompt(25, "approval", pending=True)
-    approval = read()
-    assert len(approval["params"]["options"]) == 1
-    send(id=approval["id"], result=dict(outcome=dict(outcome="selected", optionId="yes")))
-    assert result(25) == "denied"
+    approve = dict(optionId="allow-once", kind="allow_once", name="Approve once")
+    deny = dict(optionId="reject-once", kind="reject_once", name="Deny once")
+
+    def review(i, text="approval", options=(approve, deny), backend="beta"):
+        prompt(i, text, pending=True)
+        request = read()
+        assert request["method"] == "session/request_permission"
+        params = request["params"]
+        assert params["sessionId"] == sid and params["options"] == list(options), params
+        assert params["_meta"] == {"soulsteads-acp/backend": backend, "example": True}
+        assert params["toolCall"]["toolCallId"] == "t"
+        if text != "select approval":
+            assert params["toolCall"]["rawInput"] == dict(command="echo example")
+        return request["id"]
+
+    def answer(handle, choice):
+        outcome = dict(outcome="cancelled") if choice is None else dict(outcome="selected", optionId=choice)
+        send(id=handle, result=dict(outcome=outcome))
+
+    approval = review(25, options=[deny], backend="alpha")
+    answer(approval, "allow-once")
+    assert result(25) == "cancelled"
     prompt(26, "/backend beta")
     assert "/mode" not in prompt(27, "/help")
-    prompt(28, "approval", pending=True)
-    current = read()
-    assert current["params"]["sessionId"] == sid and current["id"] != approval["id"]
-    send(id=approval["id"], result=dict(outcome=dict(outcome="selected", optionId="yes")))
-    send(id=current["id"], result=dict(outcome=dict(outcome="selected", optionId="no")))
-    assert result(28) == "no"
+    current = review(28)
+    assert current != approval
+    answer(approval, "allow-once")
+    answer(current, "reject-once")
+    assert result(28) == "denied"
+    for i, choice, expected in [(40, "allow-once", "approved"), (41, None, "cancelled"),
+                                (42, "always", "cancelled"), (43, "native-yes", "cancelled")]:
+        next_id = review(i)
+        assert next_id != current
+        answer(current, "allow-once")
+        answer(next_id, choice)
+        current = next_id
+        assert result(i) == expected
+    answer(review(44, "allow-only approval"), "reject-once")
+    assert result(44) == "cancelled"
+    for i, kind in enumerate(["ambiguous", "duplicate", "unknown"], 45):
+        assert prompt(i, kind + " approval") == "cancelled"
+    menu = [dict(optionId=f"choice-{n}", kind="allow_once", name=label)
+            for n, label in enumerate(["First", "Second"])]
+    answer(review(48, "select approval", menu), "choice-1")
+    assert result(48) == "choice-1"
     prompt(29, "/config effort high", error=True)
     prompt(30, "/backend alpha")
     assert "effort = low" in prompt(31, "/config")
