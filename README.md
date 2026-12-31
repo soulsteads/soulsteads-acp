@@ -2,9 +2,29 @@
 
 🌐 [English](README.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português (Brasil)](README.pt-BR.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Bahasa Indonesia](README.id.md) · [Русский](README.ru.md) · [Français](README.fr.md)
 
-**Integrate existing coding agents into your Rust app.**
+**Run several coding agents behind one ACP endpoint, or connect directly from Rust.**
 
-Soulsteads ACP is a Rust client library for the Agent Client Protocol (ACP). Build an editor, terminal tool or workflow around a supported installed coding agent instead of writing your own protocol client. Start sessions, send prompts and stream progress into your app. Bring your own ACP-capable agent or adapter and model sign-in; no additional Soulsteads service, model runtime or chat platform is required.
+Use the [harness service](docs/SERVICE.md) in this source tree to switch
+between Soulsteads Harness, Codex, Claude Code, Pi, OpenCode, Copilot and
+other ACP agents. An editor or Agent Messaging can connect over stdio,
+WebSocket or Streamable HTTPS. Keep separate live conversations, ask a
+second agent to review a reply, or expose a backend as a local A2A peer.
+
+Build the service on Unix, prepare a [private profile](docs/SERVICE.md#try-a-local-session)
+and run it in the foreground.
+
+```sh
+cargo build --locked --features network --bin soulsteads-acp
+target/debug/soulsteads-acp serve --config /srv/private/service.json
+```
+
+The server prints its listening address. [Connect a client](docs/NETWORK.md#connect-a-client)
+and send `/backend list` to see the active backend and available launchers.
+The published v0.2.1 installer below predates the multi-backend service.
+
+The Rust client library also works independently. Start sessions, send
+prompts and stream progress directly from an installed ACP agent or adapter.
+Bring your own model sign-in.
 
 [Add the released SDK](#add-acp-to-your-app) · [Connect from Rust](#use-it-from-rust) · [Supported agents](docs/HARNESSES.md) · [Optional developer example](#try-it)
 
@@ -54,7 +74,7 @@ cargo run --locked --example ask -- 'Explain the layout of this workspace.' /abs
 Replace the executable path and optional arguments with your agent's supported ACP launch command. The example uses your existing shell login and declines permission prompts. See the [terminal example guide](docs/CLIENT-GUIDE.md#try-it) and [agent launch commands](docs/HARNESSES.md).
 
 <a name="what-it-owns"></a>
-Permission prompts are declined by default. The crate is a protocol client, not a sandbox; only start a trusted executable. [Read the library’s scope and test commands](docs/CLIENT-GUIDE.md#what-it-owns).
+Permission prompts are declined by default. The service and library rely on host isolation. Only start a trusted executable. [Read the library’s scope and test commands](docs/CLIENT-GUIDE.md#what-it-owns).
 
 *Part of [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads); usable in an independent application.*
 

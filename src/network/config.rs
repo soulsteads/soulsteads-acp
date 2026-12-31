@@ -21,9 +21,31 @@ const MAX_PEM: usize = 256 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ServeFile {
-    pub(super) listen: SocketAddr,
-    pub(super) token_file: PathBuf,
+    pub(super) listen: Option<SocketAddr>,
+    pub(super) token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) streamable_http: bool,
+    pub(super) tls: Option<TlsFiles>,
     pub(super) workspace: PathBuf,
+    pub(super) default_backend: Option<String>,
+    #[serde(default)]
+    pub(super) backends: BTreeMap<String, Backend>,
+    // Legacy single-executable profile.
+    pub(super) program: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) args: Vec<String>,
+    #[serde(default)]
+    pub(super) env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) pass_env: Vec<String>,
+    #[serde(default)]
+    pub(super) allow_approval: bool,
+    pub(super) controls: Option<Controls>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Backend {
     pub(super) program: PathBuf,
     #[serde(default)]
     pub(super) args: Vec<String>,
@@ -34,10 +56,61 @@ pub(super) struct ServeFile {
     #[serde(default)]
     pub(super) allow_approval: bool,
     #[serde(default)]
-    pub(super) streamable_http: bool,
-    #[serde(default)]
     pub(super) controls: Controls,
-    pub(super) tls: Option<TlsFiles>,
+    pub(super) a2a: Option<Peer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Peer {
+    pub(super) listen: SocketAddr,
+    pub(super) token_file: PathBuf,
+}
+
+impl ServeFile {
+    pub(super) fn default_name(&self) -> &str {
+        self.default_backend.as_deref().unwrap_or("default")
+    }
+
+    pub(super) fn prepare(&mut self) -> Result<()> {
+        let invalid =
+            NetworkError::Configuration("choose a single program or a named backend registry");
+        if let Some(program) = self.program.take() {
+            if self.default_backend.is_some() || !self.backends.is_empty() {
+                return Err(invalid);
+            }
+            self.backends.insert(
+                "default".into(),
+                Backend {
+                    program,
+                    args: std::mem::take(&mut self.args),
+                    env: std::mem::take(&mut self.env),
+                    pass_env: std::mem::take(&mut self.pass_env),
+                    allow_approval: self.allow_approval,
+                    controls: self.controls.take().unwrap_or_default(),
+                    a2a: None,
+                },
+            );
+        } else if self.default_backend.is_none()
+            || !self.backends.contains_key(self.default_name())
+            || self.backends.len() > 16
+            || !self.args.is_empty()
+            || !self.env.is_empty()
+            || !self.pass_env.is_empty()
+            || self.allow_approval
+            || self.controls.is_some()
+        {
+            return Err(invalid);
+        } else {
+            for (name, backend) in &mut self.backends {
+                if !super::commands::backend_name(name) {
+                    return Err(NetworkError::Configuration("invalid backend name"));
+                }
+                backend.controls.normalized_commands = true;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Deserialize)]

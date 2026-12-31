@@ -1,0 +1,215 @@
+# Run several harnesses behind one ACP endpoint
+
+Use this source build when a chat bridge, editor or workflow should reach
+several installed coding agents on one host. The service starts one process
+for the initial backend and starts the others on demand. Each ACP connection
+owns its processes. Two connections can run turns concurrently.
+
+## Try a local session
+
+Build on Unix as an unprivileged account. Choose an existing workspace and
+two trusted [ACP executables](HARNESSES.md). Sign in to each under the
+profile it will use. These commands build the service and an example client.
+
+```sh
+cargo build --locked --features network --bin soulsteads-acp --example ask
+```
+
+Save the following as a private JSON file outside the workspace. Replace
+the example paths. Either profile can be omitted if you update
+`default_backend` to a remaining name.
+
+```json
+{
+  "workspace": "/srv/workspaces/review",
+  "default_backend": "soulsteads",
+  "backends": {
+    "soulsteads": {
+      "program": "/opt/soulsteads/bin/soulsteads-harness",
+      "args": ["--config", "/srv/private/agent.toml", "--home", "/srv/private/harness-state", "acp"]
+    },
+    "pi": {
+      "program": "/opt/soulsteads/bin/pi-acp-rust",
+      "env": {
+        "HOME": "/srv/private/pi",
+        "PI_PATH": "/usr/local/bin/pi",
+        "PATH": "/usr/local/bin:/usr/bin:/bin"
+      }
+    }
+  }
+}
+```
+
+Run this check from the repository root. The client uses its working
+directory as the ACP workspace.
+
+```sh
+chmod 600 /srv/private/service.json
+bin="$PWD/target/debug"
+(cd /srv/workspaces/review && "$bin/examples/ask" --capture '/backend list' \
+  "$bin/soulsteads-acp" stdio --config /srv/private/service.json)
+```
+
+Expect `Active backend: soulsteads` and `pi (stopped)`. Listing backends
+does not submit a model prompt. Each run of `ask` closes its connection.
+For ongoing chat, configure your ACP client to launch the same
+`soulsteads-acp stdio --config /srv/private/service.json` command. This mode
+uses stdin and stdout only. It opens no listeners.
+
+The [six-backend example](../examples/service.json) includes Soulsteads
+Harness, Codex, Claude Code, Pi, OpenCode and GitHub Copilot CLI. Remove
+entries you haven't installed. The Codex, Claude and Pi examples use the
+standalone Rust adapters built by
+[Agent Messaging](https://github.com/soulsteads/soulsteads-agent-messaging).
+You can also use its executable with `["--acp-adapter", "pi"]` and the
+corresponding adapter name for Codex or Claude. For OpenCode you can also use
+the [native REST adapter](NETWORK.md#opencode-native-api). To add another
+ACP v1 stdio program, give it a name and specify its executable and arguments.
+
+## Control a conversation
+
+Send each command as one text block in `session/prompt`. Continue using
+the original public session ID. Wait for the reply before the next turn.
+
+| Command | Effect |
+| --- | --- |
+| `/backend` or `/backend list` | Show configured names and which processes this connection has started. |
+| `/backend status` | Show the active backend. |
+| `/backend start pi` | Start Pi and negotiate a session without changing selection. |
+| `/backend pi` | Switch to Pi, starting it if needed. Switching back returns to its live session. |
+| `/backend stop pi` | Stop an inactive Pi and discard its live session. |
+| `/backend restart pi` | Start a fresh session, replace the old one and keep the selection. The two processes briefly overlap. |
+| `/handoff pi` | Switch to Pi and ask it to review the previous backend's most recent complete text reply. This submits a model prompt. |
+| `/help`, `/status`, `/cancel` | Inspect available commands, check activity or request cancellation. |
+| `/mode`, `/model`, `/config` | List permitted controls. Use `/mode plan`, `/model MODEL_ID` or `/config effort low` to change one. |
+
+Changes are refused during an active operation. For cancellation, wait for the
+turn result. An unsuccessful startup leaves the selection unchanged. Stopping
+a process does not erase files, undo tool calls or remove native records.
+Switching sends no transcript. A handoff includes up to 64 KiB of completed
+assistant text, excludes tool events and thoughts, and refuses incomplete or
+oversized replies. Review the text and destination before sending it.
+The receiving harness has its own tools and can act on untrusted content.
+
+Each backend has its own [operator controls](NETWORK.md#normalized-session-commands).
+For example, add `"controls":{"modes":["plan"],"config_options":{"effort":["low","high"]}}`
+inside the profile. Only values offered by that harness and allowed by the
+operator are usable. Named profiles always normalize commands. Native commands
+require an explicit allowlist and a current argument-free ACP descriptor.
+The service republishes commands and settings on selection. Use `/mode`
+for the current choices if an editor caches the initial mode list. Inline
+images require support in both the initial handshake and the active backend.
+The service never enables client filesystem, terminal or MCP access.
+Set `allow_approval` on individual profiles to permit one-time approvals.
+
+## Connect Agent Messaging over the network
+
+Add top-level `listen` and `token_file` as in the six-backend example.
+Follow [Network ACP](NETWORK.md#serve-a-fixed-harness-profile) for private
+file permissions and TLS. Run the service in the foreground.
+
+```sh
+target/debug/soulsteads-acp serve --config /srv/private/service.json
+```
+
+The readiness line shows the WebSocket address. Use TLS for remote access.
+Set `streamable_http` to true with TLS for HTTP/2 and SSE on the same
+port. Create the [client JSON](NETWORK.md#connect-a-client) on the Messaging
+host with the endpoint, its private bearer file and any custom CA.
+Use `workspace_alias` to map an exact local directory to the remote workspace
+when paths differ. Files are not synchronized.
+
+Messaging handles its own `/backend` menu. Configure each approved Messaging
+launcher to use the bridge with a different initial selection. Merge this
+fragment into the existing Messaging configuration and use absolute paths
+on that host.
+
+```json
+{
+  "acp": {
+    "defaultBackend": "pi",
+    "agentHome": "/srv/workspaces/review",
+    "backends": {
+      "pi": {
+        "transport": "acp",
+        "command": "/opt/soulsteads/bin/soulsteads-acp",
+        "args": ["connect", "--config", "/srv/private/client.json", "--backend", "pi"]
+      },
+      "codex": {
+        "transport": "acp",
+        "command": "/opt/soulsteads/bin/soulsteads-acp",
+        "args": ["connect", "--config", "/srv/private/client.json", "--backend", "codex"]
+      }
+    }
+  }
+}
+```
+
+A native ACP client can set `initialize.params._meta["soulsteads-acp/backend"]`
+to the exact name. The server confirms it under the same key in
+`result._meta`. The bridge checks the confirmation. A choice sets the initial
+backend only. Anyone with the ACP bearer can use every configured backend.
+Messaging controls which commands it forwards and may open a new connection
+when switching. This service supports one public session per connection.
+Disconnect closes all its workers. Saved-session loading and resuming after a
+disconnect are unavailable.
+
+## Let a harness accept A2A tasks
+
+To expose a profile as a peer, add this field **inside that backend** and
+restart the foreground server. Supply a distinct private bearer file for each
+peer. The loopback interface is compatible with the Soulsteads Harness A2A
+v1 client.
+
+```json
+"a2a": {"listen": "127.0.0.1:8470", "token_file": "/srv/private/reviewer.bearer"}
+```
+
+Give the coordinator the corresponding bearer through a private environment
+variable. For a Soulsteads Harness coordinator, configure its
+[peer and tool grants](https://github.com/soulsteads/soulsteads-agent-harness/blob/main/docs/PROTOCOLS.md#independent-a2a-peers)
+and pass only the intended token variable through its `pass_env`. Keep send
+approval enabled. Avoid circular delegations.
+
+```toml
+[a2a_peers.reviewer]
+address = "127.0.0.1:8470"
+token_env = "REVIEWER_A2A_TOKEN"
+```
+
+The public loopback card is at `/.well-known/agent-card.json`. POST to
+`/a2a` with `Authorization: Bearer …`, `A2A-Version: 1.0` and
+`Content-Type: application/json`. Use a fresh message ID for each new task.
+
+```json
+{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"messageId":"review-1","role":"ROLE_USER","parts":[{"text":"Review the README for missing prerequisites."}]},"configuration":{"returnImmediately":true}}}
+```
+
+Use `result.task.id` as `params.id` for `GetTask` or `CancelTask`.
+Poll until terminal. A cancellation request can race with completion.
+With blocking delivery, a seven-second wait can return
+`BLOCKING_WAIT_TIMEOUT`. Read `error.data[0].metadata.taskId` and follow
+the same task. Never resubmit an uncertain request.
+
+Each peer runs up to four fresh sessions concurrently, denies interactive
+permission requests, and accepts a single plain text part up to 8 KiB.
+Success requires a complete text result and a task snapshot within 15 KiB.
+Other outcomes can include cancellation or failure even if tools already
+ran. The last 64 task slots per peer are in memory. Finished records can
+be evicted, and restart loses all receipts. Repeated message IDs are
+rejected while retained. No streaming, history, continuation or push delivery
+is provided.
+
+## Operating limits
+
+Use a dedicated unprivileged Unix user and OS containment. All profiles
+share the canonical workspace and can observe changes made by other agents.
+Use separate services for different trust boundaries. Use private profile
+directories outside the workspace and avoid sharing profiles that require
+exclusive access. The service validates all executable paths and environment
+references on startup, clears child environments and never runs a client
+supplied launch command. The registry supports 1–16 names starting with a
+lowercase ASCII letter, followed by lowercase letters, digits, underscores
+or hyphens, up to 48 characters total. The words `list`, `status`, `start`,
+`stop` and `restart` are reserved. Existing single-program server files remain
+supported. Choose either a registry or a single program per file.

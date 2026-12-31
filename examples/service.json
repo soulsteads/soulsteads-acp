@@ -1,0 +1,39 @@
+{
+  "listen": "127.0.0.1:7413",
+  "token_file": "/srv/private/acp.bearer",
+  "workspace": "/srv/workspaces/review",
+  "default_backend": "soulsteads",
+  "backends": {
+    "soulsteads": {
+      "program": "/opt/soulsteads/bin/soulsteads-harness",
+      "args": ["--config", "/srv/private/agent.toml", "--home", "/srv/private/harness-state", "acp"],
+      "controls": {
+        "modes": ["plan", "build"],
+        "config_options": {"model": ["review-model", "coding-model"]}
+      }
+    },
+    "codex": {
+      "program": "/opt/soulsteads/bin/codex-acp-rust",
+      "env": {"CODEX_PATH": "/usr/local/bin/codex", "HOME": "/srv/private/codex", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    },
+    "claude": {
+      "program": "/opt/soulsteads/bin/claude-acp-rust",
+      "env": {"CLAUDE_CODE_EXECUTABLE": "/usr/local/bin/claude", "HOME": "/srv/private/claude", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    },
+    "pi": {
+      "program": "/opt/soulsteads/bin/pi-acp-rust",
+      "env": {"PI_PATH": "/usr/local/bin/pi", "HOME": "/srv/private/pi", "PATH": "/usr/local/bin:/usr/bin:/bin"},
+      "controls": {"native_commands": ["session"]}
+    },
+    "opencode": {
+      "program": "/usr/local/bin/opencode",
+      "args": ["acp"],
+      "env": {"HOME": "/srv/private/opencode", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    },
+    "copilot": {
+      "program": "/usr/local/bin/copilot",
+      "args": ["--acp", "--stdio"],
+      "env": {"HOME": "/srv/private/copilot", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+    }
+  }
+}

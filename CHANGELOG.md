@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Host named ACP backends over stdio, WebSocket and Streamable HTTPS. Select, start, stop and restart processes per connection.
+- Add explicit reply handoff, normalized configuration controls, initial backend selection for Agent Messaging and optional A2A v1 text tasks on loopback.
+
 ## 0.2.1
 
 - Add a cached root `build.sh` for the default stdio SDK, with an explicitly selected network CLI build and optional local installation.

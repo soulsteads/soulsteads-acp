@@ -109,9 +109,17 @@ pub(super) fn native_name(name: &str) -> bool {
         && (!reserved(name) || name == "compact")
 }
 
+pub(super) fn backend_name(name: &str) -> bool {
+    name.len() <= 48
+        && command_token(name)
+        && !name.bytes().any(|b| b.is_ascii_uppercase())
+        && !matches!(name, "list" | "status" | "start" | "stop" | "restart")
+}
+
 fn reserved(name: &str) -> bool {
     [
-        "help", "status", "model", "mode", "cancel", "retry", "compact",
+        "backend", "handoff", "config", "help", "status", "model", "mode", "cancel", "retry",
+        "compact",
     ]
     .iter()
     .any(|reserved| name.eq_ignore_ascii_case(reserved))
@@ -119,10 +127,18 @@ fn reserved(name: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct Catalog {
+    managed: bool,
     native: BTreeMap<String, String>,
 }
 
 impl Catalog {
+    pub(super) fn managed() -> Self {
+        Self {
+            managed: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn replace_native(&mut self, update: &Value, policy: &Controls) {
         self.native.clear();
         if let Some(available) = update["availableCommands"].as_array() {
@@ -156,8 +172,21 @@ impl Catalog {
         self.native.contains_key(name)
     }
 
-    pub(super) fn entries(&self, model: bool, mode: bool) -> BTreeMap<&str, &str> {
+    pub(super) fn entries(&self, model: bool, mode: bool, settings: bool) -> BTreeMap<&str, &str> {
         let mut entries = BTreeMap::from([("help", HELP), ("status", STATUS), ("cancel", CANCEL)]);
+        if self.managed {
+            if settings {
+                entries.insert(
+                    "config",
+                    "List or set a permitted option with /config ID VALUE",
+                );
+            }
+            entries.insert("backend", "List, select, start, stop or restart a backend");
+            entries.insert(
+                "handoff",
+                "Switch and send the last completed reply to another backend",
+            );
+        }
         if model {
             entries.insert("model", MODEL);
         }

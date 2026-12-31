@@ -47,6 +47,7 @@ enum Kind {
     ConfigOption,
     ModeCommand,
     ModelCommand,
+    ConfigCommand,
 }
 
 struct Pending {
@@ -65,6 +66,11 @@ pub(super) enum Route {
     Client(Value),
     Child(Value),
     Ignore,
+    Manage {
+        id: Value,
+        argument: String,
+        handoff: bool,
+    },
     Control {
         child: Option<Value>,
         update: Option<Value>,
@@ -77,6 +83,7 @@ impl Route {
         let (child, update, reply) = match self {
             Self::Child(child) => (Some(child), None, None),
             Self::Client(reply) => (None, None, Some(reply)),
+            Self::Manage { .. } => unreachable!("handled by router"),
             Self::Ignore => (None, None, None),
             Self::Control {
                 child,
@@ -91,9 +98,14 @@ impl Route {
 #[derive(Default)]
 pub(super) struct Session {
     initialized: bool,
-    image: bool,
+    pub(super) initial_backend: Option<String>,
+    pub(super) choices: HashSet<String>,
+    pub(super) image: bool,
     pending: HashMap<Id, Pending>,
-    seen: HashSet<Id>,
+    pub(super) seen: HashSet<Id>,
+    // A routed connection has one public session ID across native sessions.
+    public: Option<String>,
+    settings: Option<Value>,
     approval_ids: HashSet<Id>,
     approvals: HashMap<Id, Approval>,
     session: Option<String>,
@@ -101,6 +113,7 @@ pub(super) struct Session {
     catalog: Option<Catalog>,
     published_catalog: Option<Value>,
     last_turn: Option<String>,
+    pub(super) reply_text: Option<String>,
     cancelled: bool,
     early_bytes: usize,
     early: Vec<Value>,
@@ -160,6 +173,49 @@ impl Session {
         }
     }
 
+    pub(super) fn managed(public: String) -> Self {
+        Self {
+            public: Some(public),
+            catalog: Some(Catalog::managed()),
+            ..Self::default()
+        }
+    }
+
+    // Re-publish the selected session's filtered state, including empty
+    // snapshots when the previous backend offered more controls.
+    pub(super) fn snapshot(&mut self) -> Vec<Route> {
+        self.published_catalog = None;
+        let mut update = wire!({"sessionUpdate":"config_option_update"});
+        update["configOptions"] = self.settings.clone().unwrap_or_else(|| wire!([]));
+        let mut routes = vec![Route::Client(self.command_update(update))];
+        if let Some(mode) = &self.controls.mode {
+            routes.push(Route::Client(self.command_update(wire!({
+                "sessionUpdate":"current_mode_update","currentModeId":mode
+            }))));
+        }
+        routes.extend(self.catalog_update());
+        routes
+    }
+
+    pub(super) fn text_turn(&mut self, id: Value, text: String) -> Route {
+        let mut request = wire!({"jsonrpc":"2.0","method":"session/prompt","params":{
+            "sessionId":self.session, "prompt":[{"type":"text","text":text}]
+        }});
+        self.cancelled = false;
+        self.track(
+            self::id(&id).expect("validated request"),
+            Kind::Prompt,
+            &request,
+        );
+        request["id"] = id;
+        Route::Child(request)
+    }
+
+    fn matches_client(&self, value: &Value) -> bool {
+        self.session_id()
+            .is_some_and(|id| value["params"]["sessionId"] == id)
+    }
+
     pub(super) fn client(&mut self, input: &str, workspace: &Path) -> Result<Route> {
         match parse(input) {
             Ok(value) => self.client_value(value, workspace),
@@ -197,11 +253,15 @@ impl Session {
         let control_active = self.pending.values().any(|pending| {
             matches!(
                 pending.kind,
-                Kind::Mode | Kind::ConfigOption | Kind::ModeCommand | Kind::ModelCommand
+                Kind::Mode
+                    | Kind::ConfigOption
+                    | Kind::ModeCommand
+                    | Kind::ModelCommand
+                    | Kind::ConfigCommand
             )
         });
         if method == "session/cancel" && request_id.is_none() {
-            if prompt_active && !self.cancelled && self.matches_session(&value) {
+            if prompt_active && !self.cancelled && self.matches_client(&value) {
                 self.cancelled = true;
                 return Ok(Route::Child(wire!({
                     "jsonrpc":"2.0","method":"session/cancel",
@@ -218,6 +278,13 @@ impl Session {
             "initialize" if !self.initialized && self.pending.is_empty() => {
                 if value["params"]["protocolVersion"] != 1 {
                     return reject(-32602, "Only ACP protocol version 1 is available");
+                }
+                if let Some(choice) = value["params"]["_meta"].get("soulsteads-acp/backend") {
+                    let Some(name) = choice.as_str().filter(|name| self.choices.contains(*name))
+                    else {
+                        return reject(-32602, "Unknown or unavailable backend");
+                    };
+                    self.initial_backend = Some(name.to_owned());
                 }
                 value["params"] = wire!({
                     "protocolVersion":1,
@@ -241,7 +308,7 @@ impl Session {
                 value["params"] = wire!({"cwd":workspace,"mcpServers":[]});
                 Kind::New
             }
-            "session/prompt" if self.matches_session(&value) => {
+            "session/prompt" if self.matches_client(&value) => {
                 let Some(content) = value["params"]["prompt"].as_array() else {
                     return reject(-32602, "Prompt content must be an array");
                 };
@@ -304,7 +371,7 @@ impl Session {
                 Kind::Prompt
             }
             "session/set_mode" | "session/set_config_option"
-                if self.matches_session(&value) && !prompt_active && !control_active =>
+                if self.matches_client(&value) && !prompt_active && !control_active =>
             {
                 let params = &value["params"];
                 if method == "session/set_mode" {
@@ -348,6 +415,9 @@ impl Session {
     }
 
     fn track(&mut self, request_id: Id, kind: Kind, value: &Value) {
+        if kind == Kind::Prompt && self.public.is_some() {
+            self.reply_text = Some(String::new());
+        }
         let timeout = if kind == Kind::Prompt {
             PROMPT_TIMEOUT
         } else {
@@ -380,11 +450,26 @@ impl Session {
             .catalog
             .as_ref()
             .expect("normalized command is enabled");
-        let entries = catalog.entries(self.controls.model.is_some(), self.controls.mode_active);
+        let entries = catalog.entries(
+            self.controls.model.is_some(),
+            self.controls.mode_active,
+            !self.controls.settings.is_empty(),
+        );
         if !entries.contains_key(name) {
             return rejected("Slash command unavailable in this session");
         }
-        if !argument.is_empty() && !matches!(name, "model" | "mode") {
+        if matches!(name, "backend" | "handoff") {
+            let inspect = name == "backend" && matches!(argument, "" | "list" | "status");
+            if busy && !inspect {
+                return rejected("Wait for the active operation before switching backends");
+            }
+            return Command::Local(Route::Manage {
+                id: id.clone(),
+                argument: argument.to_owned(),
+                handoff: name == "handoff",
+            });
+        }
+        if !argument.is_empty() && !matches!(name, "model" | "mode" | "config") {
             return rejected("This slash command does not accept arguments");
         }
         let text = match name {
@@ -421,6 +506,34 @@ impl Session {
                     "No active native turn to cancel."
                 };
                 return Command::Local(self.local_result(id, text, !busy, child));
+            }
+            "config" => {
+                if argument.is_empty() {
+                    return Command::Local(self.local_result(
+                        id,
+                        &self.settings_text(),
+                        !busy,
+                        None,
+                    ));
+                }
+                let Some((key, value)) = argument.split_once(' ') else {
+                    return rejected("Use /config or /config ID VALUE");
+                };
+                let value = value.trim_start();
+                if busy
+                    || !self
+                        .controls
+                        .settings
+                        .get(key)
+                        .is_some_and(|choices| choices.contains(value))
+                {
+                    return rejected("Configuration unavailable, not offered, or busy");
+                }
+                return Command::Set {
+                    method: "session/set_config_option",
+                    params: wire!({"sessionId":self.session,"configId":key,"value":value}),
+                    kind: Kind::ConfigCommand,
+                };
             }
             "model" => {
                 let (config_id, current) = self.controls.model.as_ref().expect("model is visible");
@@ -460,7 +573,31 @@ impl Session {
         Command::Local(self.local_result(id, &text, !busy, None))
     }
 
-    fn local_result(&self, id: &Value, text: &str, stream: bool, child: Option<Value>) -> Route {
+    fn settings_text(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(items) = self.settings.as_ref().and_then(Value::as_array) {
+            for item in items {
+                if let (Some(key), Some(current)) =
+                    (item["id"].as_str(), item["currentValue"].as_str())
+                    && let Some(choices) = self.controls.settings.get(key)
+                {
+                    lines.push(format!("{key} = {current} ({}).", list(choices)));
+                }
+            }
+        }
+        if lines.is_empty() {
+            return "No permitted settings available.".into();
+        }
+        lines.join("\n")
+    }
+
+    pub(super) fn local_result(
+        &self,
+        id: &Value,
+        text: &str,
+        stream: bool,
+        child: Option<Value>,
+    ) -> Route {
         let update = stream.then(|| {
             self.command_update(wire!({
                 "sessionUpdate":"agent_message_chunk",
@@ -492,10 +629,11 @@ impl Session {
 
     fn catalog_update(&mut self) -> Option<Route> {
         self.session.as_ref()?;
-        let entries = self
-            .catalog
-            .as_ref()?
-            .entries(self.controls.model.is_some(), self.controls.mode_active);
+        let entries = self.catalog.as_ref()?.entries(
+            self.controls.model.is_some(),
+            self.controls.mode_active,
+            !self.controls.settings.is_empty(),
+        );
         let available = wire!(
             entries
                 .iter()
@@ -596,6 +734,14 @@ impl Session {
                 if let Some(meta) = result.get_mut("_meta").and_then(Value::as_object_mut) {
                     meta.remove("connectionId");
                 }
+                if let Some(name) = &self.initial_backend {
+                    let meta = result
+                        .entry("_meta".to_owned())
+                        .or_insert_with(|| wire!({}));
+                    meta.as_object_mut()
+                        .ok_or(NetworkError::Protocol)?
+                        .insert("soulsteads-acp/backend".into(), wire!(name));
+                }
                 self.initialized = true;
             }
             Kind::New => {
@@ -625,6 +771,10 @@ impl Session {
                             _ => true,
                         }
                 });
+                self.settings = value["result"].get("configOptions").cloned();
+                if let Some(public) = &self.public {
+                    value["result"]["sessionId"] = wire!(public);
+                }
                 let mut outgoing = vec![Route::Client(value)];
                 outgoing.extend(
                     early
@@ -636,6 +786,9 @@ impl Session {
             }
             Kind::Prompt => {
                 self.approvals.clear();
+                if value["result"]["stopReason"] != "end_turn" {
+                    self.reply_text = None;
+                }
                 self.last_turn = Some(
                     match value["result"]["stopReason"].as_str() {
                         Some("end_turn") => "end_turn",
@@ -648,13 +801,14 @@ impl Session {
                     .to_owned(),
                 );
             }
-            Kind::ConfigOption | Kind::ModelCommand => {
+            Kind::ConfigOption | Kind::ModelCommand | Kind::ConfigCommand => {
                 if let Some(result) = value.get_mut("result") {
                     if result["configOptions"].as_array().is_none() {
                         return Err(NetworkError::Protocol);
                     }
                     self.controls.project_settings(result, controls, true);
-                    mapped_success = kind == Kind::ModelCommand;
+                    self.settings = result.get("configOptions").cloned();
+                    mapped_success = kind != Kind::ConfigOption;
                 }
             }
             Kind::Mode | Kind::ModeCommand => {
@@ -675,8 +829,9 @@ impl Session {
             _ => {}
         }
         let route = match kind {
-            Kind::ModelCommand | Kind::ModeCommand if mapped_success => {
+            Kind::ModelCommand | Kind::ModeCommand | Kind::ConfigCommand if mapped_success => {
                 let text = match kind {
+                    Kind::ConfigCommand => Some(self.settings_text()),
                     Kind::ModelCommand => self
                         .controls
                         .model
@@ -749,6 +904,15 @@ impl Session {
         }
         let mut request = value.clone();
         request["params"]["options"] = Value::Array(offered);
+        // Child request IDs are local to each process. Never let an old
+        // decision authorize a different process that reused the ID.
+        let key = if self.public.is_some() {
+            let external = uuid::Uuid::new_v4().to_string();
+            request["id"] = wire!(external);
+            Id::String(external)
+        } else {
+            key
+        };
         self.approvals.insert(
             key,
             Approval {
@@ -771,11 +935,11 @@ impl Session {
                 .is_some_and(|choice| approval.options.contains(choice))
         {
             return Route::Child(permission(
-                &value["id"],
+                &approval.id,
                 wire!({"outcome":"selected","optionId":outcome["optionId"].as_str()}),
             ));
         }
-        Route::Child(cancelled(&value["id"]))
+        Route::Child(cancelled(&approval.id))
     }
 
     fn matches_session(&self, value: &Value) -> bool {
@@ -789,7 +953,23 @@ impl Session {
             return Vec::new();
         };
         match update["sessionUpdate"].as_str() {
-            Some("config_option_update") => self.controls.project_settings(update, controls, true),
+            Some("agent_message_chunk") if self.pending(Kind::Prompt) => {
+                if let Some(text) = &mut self.reply_text {
+                    let content = &update["content"];
+                    if content["type"] == "text"
+                        && let Some(chunk) = content["text"].as_str()
+                        && text.len() + chunk.len() <= 64 * 1024
+                    {
+                        text.push_str(chunk);
+                    } else {
+                        self.reply_text = None;
+                    }
+                }
+            }
+            Some("config_option_update") => {
+                self.controls.project_settings(update, controls, true);
+                self.settings = update.get("configOptions").cloned();
+            }
             Some("current_mode_update") => {
                 self.controls.mode = option_id(&update["currentModeId"])
                     .filter(|mode| self.controls.modes.contains(*mode))
@@ -823,7 +1003,9 @@ impl Session {
     }
 
     pub(super) fn session_id(&self) -> Option<&str> {
-        self.session.as_deref()
+        self.session
+            .as_deref()
+            .map(|native| self.public.as_deref().unwrap_or(native))
     }
 
     pub(super) fn permission_pending(&self, response: &Value) -> bool {
@@ -1004,10 +1186,27 @@ fn safe_content(value: &Value, image: bool) -> bool {
         .is_some_and(|fields| fields.keys().all(|name| allowed.contains(&name.as_str())))
 }
 
-pub(super) fn mapped_line(line: &str, alias: Option<&WorkspaceAlias>) -> Result<Route> {
+pub(super) fn mapped_line(
+    line: &str,
+    alias: Option<&WorkspaceAlias>,
+    backend: Option<&str>,
+) -> Result<Route> {
     let mut value = parse(line).map_err(|_| NetworkError::Protocol)?;
     if !object(&value) {
         return Err(NetworkError::Protocol);
+    }
+    if value["method"] == "initialize"
+        && let Some(name) = backend
+    {
+        let params = value["params"]
+            .as_object_mut()
+            .ok_or(NetworkError::Protocol)?;
+        let meta = params
+            .entry("_meta".to_owned())
+            .or_insert_with(|| wire!({}));
+        meta.as_object_mut()
+            .ok_or(NetworkError::Protocol)?
+            .insert("soulsteads-acp/backend".into(), wire!(name));
     }
     if let Some(alias) = alias
         && matches!(

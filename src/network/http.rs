@@ -1,6 +1,6 @@
 //! Authenticated Streamable HTTP transport for the ACP v1 session actor.
 use bytes::Bytes;
-use futures::{StreamExt, stream};
+use futures::stream;
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Version,
@@ -30,9 +30,9 @@ use uuid::Uuid;
 use super::{
     NetworkError, Result,
     json::{Value, parse},
+    router::Router,
     rpc::{self, Id, Route, Session},
-    server::{self, IDLE, OwnedChild, Policy, STARTUP},
-    transport_write,
+    server::{self, IDLE, Policy, STARTUP},
 };
 use crate::wire;
 
@@ -342,7 +342,7 @@ impl Service {
         let Ok(permit) = self.permits.clone().try_acquire_owned() else {
             return status(StatusCode::TOO_MANY_REQUESTS);
         };
-        let mut session = Session::new(self.policy.config.controls.normalized_commands);
+        let mut session = Router::initial(&self.policy.config);
         let first = match session.client_value(value, &self.policy.config.workspace) {
             Ok(Route::Child(value)) => value,
             Ok(Route::Client(error)) => return json_response(StatusCode::BAD_REQUEST, &error),
@@ -663,38 +663,21 @@ impl Actor {
     async fn run(
         mut self,
         policy: &Policy,
-        mut session: Session,
+        session: Session,
         first: Value,
         reply: oneshot::Sender<Value>,
         mut stop: watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut child = OwnedChild::start(&policy.config)?;
-        let (Some(mut stdin), Some(stdout)) = (child.child.stdin.take(), child.child.stdout.take())
-        else {
-            return child
-                .finish(std::future::pending())
-                .await
-                .and(Err(NetworkError::Closed));
-        };
-        let mut child_output = wire::incoming(stdout);
+        let mut router = Router::start(&policy.config, session)?;
         let mut local_stop = self.stop.clone();
         let drive = async {
-            transport_write(&mut stdin, &first).await?;
+            router.deliver(Route::Child(first)).await?;
             let value = time::timeout(STARTUP, async {
                 loop {
-                    let line = child_output.next().await.ok_or(NetworkError::Closed)??;
-                    let incoming = session.child(
-                        &line,
-                        policy.config.allow_approval,
-                        &policy.config.controls,
-                    )?;
-                    for route in incoming {
-                        match route {
-                            Route::Client(value) => return Ok(value),
-                            Route::Child(value) => transport_write(&mut stdin, &value).await?,
-                            Route::Ignore => {}
-                            Route::Control { .. } => return Err(NetworkError::Protocol),
-                        }
+                    let event = router.next().await;
+                    let replies = router.receive(event).await?.ok_or(NetworkError::Closed)?;
+                    if let Some(value) = replies.into_iter().next() {
+                        return Ok::<_, NetworkError>(value);
                     }
                 }
             })
@@ -709,7 +692,7 @@ impl Actor {
             tokio::pin!(idle);
             let subscribe_deadline = time::Instant::now() + STARTUP;
             loop {
-                let deadline = session.deadline();
+                let deadline = router.session().deadline();
                 let no_stream = self
                     .streams
                     .lock()
@@ -724,20 +707,21 @@ impl Actor {
                         }
                     }
                     _ = server::wait_deadline(deadline) => {
-                        for route in session.expire()? {
-                            self.deliver(&mut stdin, route, None).await?;
+                        for route in router.session_mut().expire()? {
+                            for message in router.deliver(route).await? {
+                                self.emit(message, None)?;
+                            }
                         }
                     }
                     incoming = self.input.recv() => {
                         let Some(post) = incoming else { break Ok(()); };
-                        self.accept(post, &mut session, policy, &mut stdin).await?;
+                        self.accept(post, &mut router, policy).await?;
                     }
-                    line = child_output.next() => {
-                        let Some(line) = line else { break Ok(()); };
-                        let routes = session.child(&line?, policy.config.allow_approval, &policy.config.controls)?;
-                        self.register_session(&session)?;
-                        for route in routes {
-                            self.deliver(&mut stdin, route, None).await?;
+                    event = router.next() => {
+                        let Some(messages) = router.receive(event).await? else { break Ok(()); };
+                        self.register_session(router.session())?;
+                        for message in messages {
+                            self.emit(message, None)?;
                         }
                     }
                 }
@@ -753,11 +737,8 @@ impl Actor {
 
         // Close both delivery scopes before waiting for the child to drain.
         self.shutdown.send_replace(true);
-        drop(stdin);
         drop(self);
-        child
-            .finish(async move { while matches!(child_output.next().await, Some(Ok(_))) {} })
-            .await?;
+        router.finish().await?;
         result
     }
 
@@ -774,14 +755,8 @@ impl Actor {
         Ok(())
     }
 
-    async fn accept(
-        &mut self,
-        post: Post,
-        session: &mut Session,
-        policy: &Policy,
-        stdin: &mut tokio::process::ChildStdin,
-    ) -> Result<()> {
-        let scope = match post_scope(&post, session) {
+    async fn accept(&mut self, post: Post, router: &mut Router<'_>, policy: &Policy) -> Result<()> {
+        let scope = match post_scope(&post, router.session()) {
             Ok(scope) => scope,
             Err(code) => {
                 let _ = post.reply.send(code);
@@ -798,31 +773,19 @@ impl Actor {
             .is_string()
             .then(|| rpc::id(&post.value["id"]))
             .flatten();
-        let route = session.client_value(post.value, &policy.config.workspace)?;
-        if matches!(route, Route::Child(_))
+        let route = router
+            .session_mut()
+            .client_value(post.value, &policy.config.workspace)?;
+        let deferred = matches!(route, Route::Child(_) | Route::Manage { handoff: true, .. });
+        let messages = router.deliver(route).await?;
+        if deferred
+            && router.session().has_pending()
             && let Some(id) = id
         {
             self.routes.insert(id, scope);
         }
-        self.deliver(stdin, route, Some(scope)).await?;
-        for route in session.cancelled_approvals() {
-            self.deliver(stdin, route, None).await?;
-        }
-        Ok(())
-    }
-
-    async fn deliver(
-        &mut self,
-        stdin: &mut tokio::process::ChildStdin,
-        route: Route,
-        scope: Option<Scope>,
-    ) -> Result<()> {
-        let (child, updates) = route.split();
-        if let Some(value) = child {
-            transport_write(stdin, &value).await?;
-        }
-        for value in updates {
-            self.emit(value, scope)?;
+        for value in messages {
+            self.emit(value, Some(scope))?;
         }
         Ok(())
     }
