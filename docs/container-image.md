@@ -12,6 +12,10 @@ volume=soulsteads-acp-data
 "$engine" volume create "$volume"
 ```
 
+The smoke test checks that the installed client rejects a wrong bearer and
+completes one authenticated WebSocket prompt against a local fixture. It
+checks the streamed reply and terminal result over the stdio bridge.
+
 The default command displays help. The image runs as UID/GID 10001 and
 uses a private home under `/data`. Use a dedicated local volume. Avoid host
 home directories, credentials in build contexts and engine sockets.
