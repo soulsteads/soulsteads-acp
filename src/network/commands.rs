@@ -200,7 +200,7 @@ impl Catalog {
                     "List or set a permitted option with /config ID VALUE",
                 );
             }
-            entries.insert("backend", "Switch with context via /backend NAME or skip it with /backend NAME --no-carry. Also list, start, stop or restart.");
+            entries.insert("backend", "Switch without sharing via /backend NAME; use /backend NAME --carry to explicitly share. Also list, start, stop or restart.");
             entries.insert(
                 "handoff",
                 "Switch and send the last completed reply to another backend",

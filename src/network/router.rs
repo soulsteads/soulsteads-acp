@@ -303,8 +303,8 @@ impl<'a> Router<'a> {
         let Some(profile) = self.config.backends.get(name) else {
             return reject("Unknown backend. Use /backend list");
         };
-        if ((carry == Some(true) || handoff) && !profile.share_context)
-            || (handoff && !self.session().share_context)
+        if (carry == Some(true) || handoff)
+            && (!profile.share_context || !self.session().share_context)
         {
             return reject("Context sharing is disabled for this backend");
         }
@@ -386,7 +386,9 @@ impl<'a> Router<'a> {
             self.active = name.to_owned();
         }
         self.session_mut().connection = connection;
-        if handoff || carry == Some(false) {
+        // Selecting a backend without explicit carry consent must not disclose
+        // missed turns, including when returning to an existing native session.
+        if handoff || (action == "select" && carry != Some(true)) {
             self.session_mut().context_cursor = self.session().connection.history.position();
         }
         if name == self.active {
@@ -400,7 +402,7 @@ impl<'a> Router<'a> {
                 let session = self.session();
                 if !session.share_context {
                     text.push_str(". Context sharing is disabled for this backend.");
-                } else if carry == Some(false) {
+                } else if carry != Some(true) {
                     text.push_str(". Skipped prior conversation context.");
                 } else if session.context_cursor < session.connection.history.position() {
                     text.push_str(". Recent context will accompany your next text prompt.");

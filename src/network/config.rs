@@ -61,6 +61,7 @@ pub(super) struct Backend {
     pub(super) a2a: Option<Peer>,
     #[serde(default)]
     pub(super) allow_resume: bool,
+    // Eligibility for explicit carry or handoff, not consent to implicit transfer.
     #[serde(default = "share_by_default")]
     pub(super) share_context: bool,
     #[serde(skip)]

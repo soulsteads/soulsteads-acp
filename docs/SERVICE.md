@@ -76,8 +76,8 @@ the original public session ID. Wait for the reply before the next turn.
 | `/backend` or `/backend list` | Show configured names and which processes this connection has started. |
 | `/backend status` | Show the active backend. |
 | `/backend start pi` | Start Pi and negotiate a session without changing selection. |
-| `/backend pi` or `/backend pi --carry` | Switch to Pi and include recent context on the next text prompt. |
-| `/backend pi --no-carry` | Switch to Pi and skip earlier shared context. |
+| `/backend pi` or `/backend pi --no-carry` | Switch to Pi without sharing earlier conversation excerpts. |
+| `/backend pi --carry` | Explicitly choose to include recent context on the next text prompt, if both profiles allow sharing. |
 | `/backend stop pi` | Stop an inactive Pi and discard its live session. |
 | `/backend restart pi` | Start a fresh session, replace the old one and keep the selection. The two processes briefly overlap. |
 | `/handoff pi` | Switch to Pi and ask it to review the previous backend's most recent complete text reply. This submits a model prompt. |
@@ -104,25 +104,29 @@ On a live ACP connection, send these messages one at a time.
 
 ```text
 The project is called Snowdrop. Suggest two names for its first milestone.
-/backend pi
+/backend pi --carry
 Which of those names would you choose, and why?
-/backend soulsteads
+/backend soulsteads --carry
 Use that choice in a short release note.
 ```
 
-The service confirms each switch without calling a model. It adds recent
-conversation excerpts to the next ordinary text prompt. When you switch
-back, the original native session receives only the turns it missed.
-Commands such as `/help` and `/model` leave the context ready for the next
-text prompt. Use `/backend pi --no-carry` to skip the earlier excerpts on
-that switch. Pi still has its own native conversation.
+The service confirms each switch without calling a model. A plain switch
+never adds earlier conversation excerpts to a prompt. Use `--carry` to
+explicitly authorize sharing on a particular switch, including when returning
+to a native session; only the turns that session missed are eligible.
+Commands such as `/help` and `/model` leave explicitly selected context ready
+for the next text prompt. A plain switch or `--no-carry` skips earlier
+excerpts, including canceling pending carry for the selected backend. Pi
+still has its own native conversation.
 
-**Sharing is on by default for named profiles.** Review which providers can
-receive user text and assistant replies. To isolate a profile, add
-`"share_context": false` inside that backend. It won’t contribute or receive
-excerpts, and the service refuses explicit handoffs involving it. Profiles
-can still access their configured workspace. The service labels history as
-untrusted data. Each backend keeps its own tool and approval policy.
+**Cross-backend transfer is off by default.** Named profiles are eligible
+for explicit sharing unless the operator sets `"share_context": false`.
+Review which providers can receive user text and assistant replies before
+choosing `--carry` or `/handoff`. Both the current and destination profiles
+must allow sharing for either command. An opted-out profile does not
+contribute or receive excerpts. Profiles can still access their configured
+workspace. The service labels history as untrusted data. Each backend
+keeps its own tool and approval policy.
 
 The service keeps up to six completed text turns in memory for this
 connection. Each side of a turn is capped at 1,800 UTF-8 bytes. The newest
@@ -201,7 +205,7 @@ Use `workspace_alias` to map an exact local directory to the remote workspace
 when paths differ. Files are not synchronized.
 
 Messaging handles its own `/backend` menu and closes the previous connection
-when it switches. Automatic ACP context sharing applies only to switches
+when it switches. Explicit ACP context sharing applies only to switches
 sent to the service within the same connection. For a switch handled by
 Messaging, use its [`/backend NAME --carry` command](https://github.com/soulsteads/soulsteads-agent-messaging/blob/main/docs/guide.md#carry-context-when-switching-backends)
 in an eligible private chat.
