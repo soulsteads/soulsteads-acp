@@ -118,12 +118,14 @@ connection. HTTP and WebSocket connection IDs are distinct.
 Open the connection SSE stream within ten seconds of initialization. Closing
 either subscribed stream ends the attachment and settles its child. A short
 acknowledgement window lets clients issue their closing DELETE after dropping
-SSE. It cannot reopen a stream or dispatch work. There is no event replay
+SSE. It cannot reopen a stream or dispatch work. There is no SSE event replay
 or automatic recovery. Single-program profiles
 cannot reopen saved sessions. A [named profile with reattachment enabled](SERVICE.md#reopen-a-session-after-a-disconnect)
 accepts `session/load` or `session/resume` on the connection stream before
 attaching a session. Send the original ID in the parameters and omit the
-session header for this request.
+session header for this request. If a successful load includes history, its
+`session/update` notifications arrive on the connection stream before the
+load response. Subscribe to the session stream after that response.
 Use a qualified HTTP/2 client with a CA that authenticates this listener.
 
 Remote mode and string configuration controls require a separate operator

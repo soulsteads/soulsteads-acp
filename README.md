@@ -10,16 +10,20 @@ other ACP agents. An editor or Agent Messaging can connect over stdio,
 WebSocket or Streamable HTTPS. Keep separate live conversations, ask a
 second agent to review a reply, or expose a backend as a local A2A peer.
 
-Build the service on Unix, prepare a [private profile](docs/SERVICE.md#try-a-local-session)
-and run it in the foreground.
+On Unix, save a [private profile](docs/SERVICE.md#try-a-local-session) and
+replace its example paths. From the repository root, try a local session:
 
 ```sh
-cargo build --locked --features network --bin soulsteads-acp
-target/debug/soulsteads-acp serve --config /srv/private/service.json
+cargo build --locked --features network --bin soulsteads-acp --example ask
+chmod 600 /srv/private/service.json
+bin="$PWD/target/debug"
+(cd /srv/workspaces/review && "$bin/examples/ask" --capture '/backend list' \
+  "$bin/soulsteads-acp" stdio --config /srv/private/service.json)
 ```
 
-The server prints its listening address. [Connect a client](docs/NETWORK.md#connect-a-client)
-and send `/backend list` to see the active backend and available launchers.
+With the example profile, expect `Active backend: soulsteads` and `pi (stopped)`.
+This check opens no listener and sends no model prompt. To connect remotely,
+follow the [network service setup](docs/SERVICE.md#connect-agent-messaging-over-the-network).
 The published v0.2.1 installer below predates the multi-backend service.
 
 The Rust client library also works independently. Start sessions, send

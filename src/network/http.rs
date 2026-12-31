@@ -544,6 +544,15 @@ pub(super) fn agent_event(
     }
 }
 
+/// Before attachment the connection stream can carry only the pending load's
+/// updates, not callbacks or traffic for another session.
+pub(super) fn load_update(value: &Value, loading: Option<&str>) -> Result<()> {
+    if value["method"] != "session/update" {
+        return Err(NetworkError::Protocol);
+    }
+    agent_event(value, Scope::Session, loading).map(|_| ())
+}
+
 struct Message {
     bytes: Bytes,
     _permit: OwnedSemaphorePermit,
@@ -569,7 +578,12 @@ struct Actor {
     budget: Arc<Semaphore>,
     stop: watch::Receiver<bool>,
     shutdown: watch::Sender<bool>,
-    routes: HashMap<Id, Scope>,
+    routes: HashMap<Id, ReplyRoute>,
+}
+
+struct ReplyRoute {
+    scope: Scope,
+    load: bool,
 }
 
 impl Connection {
@@ -724,9 +738,7 @@ impl Actor {
                     event = router.next() => {
                         let Some(messages) = router.receive(event).await? else { break Ok(()); };
                         self.register_session(router.session())?;
-                        for message in messages {
-                            self.emit(message, None)?;
-                        }
+                        self.emit_child_messages(messages, router.session().session_id())?;
                     }
                 }
                 idle.as_mut().reset(time::Instant::now() + IDLE);
@@ -777,6 +789,7 @@ impl Actor {
             .is_string()
             .then(|| rpc::id(&post.value["id"]))
             .flatten();
+        let load = post.value["method"] == "session/load";
         let route = router
             .session_mut()
             .client_value(post.value, &policy.config.workspace)?;
@@ -786,10 +799,36 @@ impl Actor {
             && router.session().has_pending()
             && let Some(id) = id
         {
-            self.routes.insert(id, scope);
+            self.routes.insert(id, ReplyRoute { scope, load });
         }
         for value in messages {
             self.emit(value, Some(scope))?;
+        }
+        Ok(())
+    }
+
+    fn emit_child_messages(&mut self, messages: Vec<Value>, attached: Option<&str>) -> Result<()> {
+        if let Some((reply, replay)) = messages.split_last()
+            && reply.get("result").is_some()
+            && let Some(id) = rpc::id(&reply["id"])
+            && self.routes.get(&id).is_some_and(|route| route.load)
+        {
+            // A load's bounded replay precedes its success in one stream.
+            // The session stream cannot open until the client learns that
+            // attachment succeeded. Queue the whole batch as one item so
+            // even the full history allowance does not exhaust queue slots.
+            let attached = attached.ok_or(NetworkError::Protocol)?;
+            let mut bytes = Vec::new();
+            for update in replay {
+                load_update(update, Some(attached))?;
+                append_event(&mut bytes, update)?;
+            }
+            append_event(&mut bytes, reply)?;
+            self.routes.remove(&id);
+            return self.emit_bytes(Scope::Connection, Bytes::from(bytes));
+        }
+        for message in messages {
+            self.emit(message, None)?;
         }
         Ok(())
     }
@@ -803,13 +842,14 @@ impl Actor {
             scope
         } else {
             let id = rpc::id(&value["id"]).ok_or(NetworkError::Protocol)?;
-            self.routes.remove(&id).ok_or(NetworkError::Protocol)?
+            self.routes.remove(&id).ok_or(NetworkError::Protocol)?.scope
         };
-        let line = value.to_string();
-        if line.len() >= wire::MAX_FRAME || line.contains('\n') {
-            return Err(NetworkError::Protocol);
-        }
-        let bytes = Bytes::from(format!("data: {line}\n\n"));
+        let mut bytes = Vec::new();
+        append_event(&mut bytes, &value)?;
+        self.emit_bytes(scope, Bytes::from(bytes))
+    }
+
+    fn emit_bytes(&self, scope: Scope, bytes: Bytes) -> Result<()> {
         let permit = self
             .budget
             .clone()
@@ -826,6 +866,20 @@ impl Actor {
             })
             .map_err(|_| NetworkError::Closed)
     }
+}
+
+fn append_event(bytes: &mut Vec<u8>, value: &Value) -> Result<()> {
+    let line = value.to_string();
+    if line.len() >= wire::MAX_FRAME || line.contains('\n') {
+        return Err(NetworkError::Protocol);
+    }
+    if bytes.len() + line.len() + b"data: \n\n".len() > MAX_BUFFERED_OUTPUT {
+        return Err(NetworkError::Closed);
+    }
+    bytes.extend_from_slice(b"data: ");
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.extend_from_slice(b"\n\n");
+    Ok(())
 }
 
 fn post_scope(post: &Post, session: &Session) -> std::result::Result<Scope, StatusCode> {

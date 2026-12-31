@@ -26,7 +26,7 @@ use tokio_rustls::TlsConnector;
 use super::{
     Endpoint, NetworkError, Result, config,
     http::{
-        CONNECTION, JSON, SESSION, SSE, Scope, agent_event, request_scope, session_id,
+        CONNECTION, JSON, SESSION, SSE, Scope, agent_event, load_update, request_scope, session_id,
         valid_envelope,
     },
     json::Value,
@@ -67,6 +67,7 @@ struct Pending {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reply {
     New,
+    Load,
     Prompt,
     Other,
 }
@@ -135,7 +136,6 @@ impl Client {
         mut output: impl AsyncWrite + Unpin,
         backend: Option<&str>,
     ) -> Result<()> {
-        let mut expected = backend;
         let mut input = wire::incoming(input);
         let result = async {
             loop {
@@ -144,8 +144,7 @@ impl Client {
                         let Some(line) = line else { break Ok(()); };
                         match rpc::mapped_line(&line?, endpoint.workspace_alias.as_ref(), backend)? {
                             Route::Child(value) => {
-                                if let Some(value) = self.post(value).await? {
-                                    super::client::verify_backend(&value, expected.take())?;
+                                if let Some(value) = self.post(value, backend).await? {
                                     transport_write(&mut output, &value).await?;
                                 }
                             }
@@ -292,12 +291,12 @@ impl Client {
         .map_err(|_| NetworkError::Closed)
     }
 
-    async fn post(&mut self, value: Value) -> Result<Option<Value>> {
+    async fn post(&mut self, value: Value, backend: Option<&str>) -> Result<Option<Value>> {
         if !valid_envelope(&value) {
             return Ok(Some(rpc::error(&Value::Null, -32600, "Invalid Request")));
         }
         if self.connection_id.is_none() {
-            return self.initialize(&value).await.map(Some);
+            return self.initialize(&value, backend).await.map(Some);
         }
         let Some(method) = value["method"].as_str() else {
             let id = rpc::id(&value["id"]).ok_or(NetworkError::Protocol)?;
@@ -348,7 +347,8 @@ impl Client {
         }
         if let Some(id) = id {
             let kind = match method {
-                "session/new" | "session/load" | "session/resume" => Reply::New,
+                "session/new" | "session/resume" => Reply::New,
+                "session/load" => Reply::Load,
                 "session/prompt" => {
                     self.prompts.push_back(id.clone());
                     Reply::Prompt
@@ -373,7 +373,7 @@ impl Client {
         Ok(None)
     }
 
-    async fn initialize(&mut self, value: &Value) -> Result<Value> {
+    async fn initialize(&mut self, value: &Value, backend: Option<&str>) -> Result<Value> {
         let id = rpc::id(&value["id"]).ok_or(NetworkError::Protocol)?;
         if value["method"] != "initialize" || request_scope(value)?.0 != Scope::Connection {
             return Err(NetworkError::Protocol);
@@ -430,6 +430,7 @@ impl Client {
         {
             return Err(NetworkError::Protocol);
         }
+        super::client::verify_backend(&initialized, backend)?;
         self.connection = Some(self.subscribe(false).await.map_err(|error| match error {
             NetworkError::Closed | NetworkError::Timeout => NetworkError::Interrupted,
             other => other,
@@ -464,7 +465,16 @@ impl Client {
         output: &mut (impl AsyncWrite + Unpin),
     ) -> Result<()> {
         if value.get("method").is_some() {
-            if let Some(id) = agent_event(&value, scope, self.session_id.as_deref())? {
+            if scope == Scope::Connection {
+                let loading = session_id(&value["params"]["sessionId"]).filter(|session| {
+                    self.session_id.is_none()
+                        && self.pending.values().any(|pending| {
+                            pending.kind == Reply::Load
+                                && pending.attachment.as_deref() == Some(*session)
+                        })
+                });
+                load_update(&value, loading)?;
+            } else if let Some(id) = agent_event(&value, scope, self.session_id.as_deref())? {
                 if self.prompts.is_empty()
                     || self.live_callbacks.len() >= rpc::MAX_APPROVALS
                     || self.callback_ids.len() >= rpc::MAX_IDS
@@ -490,7 +500,7 @@ impl Client {
                 return Err(NetworkError::Protocol);
             }
             if let Some(result) = value.get("result") {
-                if pending.kind == Reply::New {
+                if matches!(pending.kind, Reply::New | Reply::Load) {
                     let session = match pending.attachment.as_deref() {
                         Some(requested) => {
                             if result

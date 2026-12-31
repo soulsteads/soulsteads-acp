@@ -7,7 +7,7 @@ use super::{
 use crate::{Client, Error, Limits, Permissions, wire};
 use agent_client_protocol::Lines;
 use futures::{SinkExt, StreamExt};
-use std::{collections::HashSet, ops::Deref, path::PathBuf, time::Duration};
+use std::{collections::HashMap, ops::Deref, path::PathBuf, time::Duration};
 use tokio::{io, net::TcpStream, task::JoinHandle, time};
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
@@ -200,8 +200,7 @@ pub async fn bridge_backend(endpoint: Endpoint, backend: Option<&str>) -> Result
     let mut socket = dial(&endpoint).await?;
     let mut input = wire::incoming(tokio::io::stdin());
     let mut output = tokio::io::stdout();
-    let mut pending = HashSet::new();
-    let mut expected = backend;
+    let mut pending = HashMap::new();
     loop {
         tokio::select! {
             line = input.next() => {
@@ -212,10 +211,13 @@ pub async fn bridge_backend(endpoint: Endpoint, backend: Option<&str>) -> Result
                 match rpc::mapped_line(&line?, endpoint.workspace_alias.as_ref(), backend)? {
                     Route::Child(value) => {
                         if value["method"].is_string() && let Some(id) = rpc::id(&value["id"]) {
-                            if pending.len() >= 8192 {
+                            let initialize = value["method"] == "initialize";
+                            if pending.len() >= rpc::MAX_IDS
+                                || (backend.is_some() && pending.get(&id).is_some_and(|prior| initialize || *prior))
+                            {
                                 return Err(NetworkError::Protocol);
                             }
-                            pending.insert(id);
+                            pending.entry(id).or_insert(initialize);
                         }
                         socket_write(&mut socket, &value).await?;
                     }
@@ -228,14 +230,24 @@ pub async fn bridge_backend(endpoint: Endpoint, backend: Option<&str>) -> Result
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         let value = parse_line(&text)?;
-                        verify_backend(&value, expected.take())?;
-                        transport_write(&mut output, &value).await?;
-                        if value.get("method").is_none()
-                            && (value.get("result").is_some() != value.get("error").is_some())
-                            && let Some(id) = rpc::id(&value["id"])
-                        {
-                            pending.remove(&id);
+                        if let Some(id) = rpc::id(&value["id"]) {
+                            let reply = value.get("method").is_none();
+                            let success = value.get("result").is_some();
+                            let failure = value.get("error").is_some();
+                            // Unrelated frames never consume a named initialize check.
+                            if backend.is_some() && pending.get(&id) == Some(&true)
+                                && (reply || success || failure)
+                            {
+                                if !reply || success == failure {
+                                    return Err(NetworkError::Protocol);
+                                }
+                                verify_backend(&value, backend)?;
+                            }
+                            if reply && success != failure {
+                                pending.remove(&id);
+                            }
                         }
+                        transport_write(&mut output, &value).await?;
                     }
                     Some(Ok(Message::Ping(_))) => super::flush(&mut socket).await?,
                     Some(Ok(Message::Close(frame))) => {
@@ -269,9 +281,12 @@ pub(super) fn parse_line(input: &str) -> Result<Value> {
     }
 }
 
-// Fail closed with an older server that ignores the initialization extension.
+// A successful initialize result must acknowledge the selected backend. An
+// ACP error can be returned normally; the next initialize is checked again.
 pub(super) fn verify_backend(value: &Value, expected: Option<&str>) -> Result<()> {
     if let Some(name) = expected
+        && value.get("method").is_none()
+        && value.get("result").is_some()
         && value.get("error").is_none()
         && value["result"]["_meta"]["soulsteads-acp/backend"] != name
     {
@@ -280,4 +295,21 @@ pub(super) fn verify_backend(value: &Value, expected: Option<&str>) -> Result<()
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notification_is_not_an_initialize_confirmation() {
+        let value = parse_line(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"own","update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"ordinary update"}}
+        }}"#,
+        )
+        .unwrap();
+        assert!(verify_backend(&value, Some("beta")).is_ok());
+    }
 }
