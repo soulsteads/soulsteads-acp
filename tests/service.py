@@ -14,6 +14,11 @@ import uuid
 from urllib.parse import urlsplit
 
 
+# Each serialized update with its fixture UUID is 16 KiB (excluding LF).
+# Exercise both documented allowances in one native response.
+LOAD_HISTORY = [f"history chunk {i:02}: " + "x" * 16162 for i in range(32)]
+
+
 def fixture():
     name = os.environ["PROFILE"]
     if name == "broken":
@@ -50,6 +55,9 @@ def fixture():
             sid = str(uuid.UUID(params["sessionId"]))
             assert Path(sid).read_text() == name
             assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
+            if method == "session/load":
+                for text in LOAD_HISTORY:
+                    update(sessionUpdate="agent_message_chunk", content=dict(type="text", text=text))
             emit(id=request["id"], result={})
         elif method == "session/set_config_option":
             assert params == dict(sessionId=sid, configId="effort", value="high")
@@ -248,14 +256,27 @@ def exercise(child, workspace, first="alpha"):
 
 
 def reconnect(client, workspace):
+    scheme = urlsplit(json.loads(Path(client).read_text())["endpoint"]).scheme
+
     def call(child, i, method, **params):
         print(json.dumps(dict(jsonrpc="2.0", id=i, method=method, params=params)),
               file=child.stdin, flush=True)
+        history = []
         while True:
-            msg = json.loads(child.stdout.readline())
+            line = child.stdout.readline()
+            assert line, (scheme, method, "bridge closed before reply", len(history))
+            msg = json.loads(line)
             if msg.get("id") == i:
+                if method in ("session/load", "session/resume"):
+                    expected = LOAD_HISTORY if method == "session/load" and "result" in msg else []
+                    assert history == expected, (scheme, method, len(history), len(expected))
+                elif method == "session/prompt":
+                    assert history == ["alpha 1 after reattachment"], (scheme, history)
                 return msg
             assert msg["params"]["sessionId"] == public
+            update = msg["params"]["update"]
+            if update["sessionUpdate"] == "agent_message_chunk":
+                history.append(update["content"]["text"])
 
     def connect(name):
         return process("connect", "--config", client, "--backend", name)
@@ -287,6 +308,19 @@ def reconnect(client, workspace):
             result = call(other, 30, "session/prompt", sessionId=public,
                           prompt=[dict(type="text", text="after reattachment")])
             assert result["result"]["stopReason"] == "end_turn"
+
+
+def retry_backend_confirmation(client):
+    with process("connect", "--config", client, "--backend", "beta") as bridge:
+        for request_id, version in [(1, 2), ("1", 1)]:
+            print(json.dumps(dict(jsonrpc="2.0", id=request_id, method="initialize",
+                                  params=dict(protocolVersion=version))), file=bridge.stdin, flush=True)
+            reply = json.loads(bridge.stdout.readline())
+            assert type(reply["id"]) is type(request_id) and reply["id"] == request_id
+            if version != 1:
+                assert reply["error"]["code"] == -32602, reply
+            else:
+                assert reply["result"]["_meta"]["soulsteads-acp/backend"] == "beta", reply
 
 
 def peer(url, token, wrong, workspace):
@@ -332,13 +366,10 @@ def peer(url, token, wrong, workspace):
             break
         time.sleep(0.05)
     assert (workspace / "peer-started").exists()
-    rpc("CancelTask", key)
-    for _ in range(100):
-        state = rpc("GetTask", key)["result"]["status"]["state"]
-        if state != "TASK_STATE_WORKING":
-            break
-        time.sleep(0.05)
-    assert state == "TASK_STATE_CANCELED"
+    canceled = rpc("CancelTask", key)["result"]
+    assert canceled["id"] == key["id"], canceled
+    assert canceled["status"]["state"] == "TASK_STATE_CANCELED", canceled
+    assert rpc("GetTask", key)["result"] == canceled
 
 
 def run(root):
@@ -388,6 +419,7 @@ basicConstraints=critical,CA:FALSE
         peer(a2a, other, token, workspace)
         for endpoint in [address, address.replace("wss:", "https:")]:
             client = private(root / "client.json", dict(endpoint=endpoint, token_file=token_file, ca_file=cert))
+            retry_backend_confirmation(client)
             reconnect(client, workspace)
             with process("connect", "--config", client, "--backend", "missing") as bad:
                 print(json.dumps(dict(jsonrpc="2.0", id=1, method="initialize",

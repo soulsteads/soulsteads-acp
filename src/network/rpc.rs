@@ -457,7 +457,7 @@ impl Session {
                     );
                 }
                 let command = match self.catalog {
-                    Some(_) => match commands::input(content) {
+                    Some(ref catalog) => match catalog.input(content) {
                         commands::Input::Ordinary => Command::Prompt,
                         commands::Input::Invalid => {
                             return reject(
@@ -594,7 +594,8 @@ impl Session {
         if !entries.contains_key(name) {
             return rejected("Slash command unavailable in this session");
         }
-        if matches!(name, "backend" | "handoff") {
+        let managed = catalog.is_managed();
+        if managed && matches!(name, "backend" | "handoff") {
             let inspect = name == "backend" && matches!(argument, "" | "list" | "status");
             if busy && !inspect {
                 return rejected("Wait for the active operation before switching backends");
@@ -605,7 +606,8 @@ impl Session {
                 handoff: name == "handoff",
             });
         }
-        if !argument.is_empty() && !matches!(name, "model" | "mode" | "config") {
+        let accepts_arguments = matches!(name, "model" | "mode") || (managed && name == "config");
+        if !argument.is_empty() && !accepts_arguments {
             return rejected("This slash command does not accept arguments");
         }
         let text = match name {
@@ -643,7 +645,7 @@ impl Session {
                 };
                 return Command::Local(self.local_result(id, text, !busy, child));
             }
-            "config" => {
+            "config" if managed => {
                 if argument.is_empty() {
                     return Command::Local(self.local_result(
                         id,
@@ -949,8 +951,8 @@ impl Session {
                         .flat_map(|update| self.accept_update(update, controls)),
                 );
                 outgoing.extend(self.catalog_update());
-                // History belongs to the load, before any new prompt. HTTP
-                // queues it on the session stream until the client subscribes.
+                // History belongs to the attachment, before any new prompt.
+                // HTTP delivers a load's initial batch on the connection stream.
                 if !new {
                     outgoing.rotate_left(1);
                 }

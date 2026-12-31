@@ -34,6 +34,7 @@ const CANCELED: &str = "TASK_STATE_CANCELED";
 const COMPLETED: &str = "TASK_STATE_COMPLETED";
 const MAX_TASKS: usize = 64;
 const MAX_RUNNING: usize = 4;
+const CANCEL_WAIT: Duration = Duration::from_secs(7);
 
 pub(super) struct Listener {
     socket: TcpListener,
@@ -70,6 +71,31 @@ impl Task {
 
     fn running(&self) -> bool {
         self.status.borrow()["status"]["state"] == WORKING
+    }
+
+    async fn cancel_and_wait(&self, wait: Duration) -> std::result::Result<Value, Value> {
+        let mut status = self.status.subscribe();
+        let finished = || json!({"code":-32002,"message":"Task already finished"});
+        if status.borrow()["status"]["state"] != WORKING {
+            return Err(finished());
+        }
+        self.cancel.send_replace(true);
+        // Only the worker publishes terminal status. Timing out stops waiting, not the worker.
+        let _ = timeout(
+            wait,
+            status.wait_for(|task| task["status"]["state"] != WORKING),
+        )
+        .await;
+        let status = status.borrow();
+        match status["status"]["state"].as_str() {
+            Some(CANCELED) => Ok(status.clone()),
+            Some(WORKING) => Err(
+                json!({"code":-32000,"message":"Cancellation not confirmed; use GetTask",
+                "data":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"a2a-protocol.org",
+                "reason":"CANCELLATION_WAIT_TIMEOUT","metadata":{"taskId":self.id,"contextId":self.context}}]}),
+            ),
+            _ => Err(finished()),
+        }
     }
 
     async fn run(&self, policy: Arc<Policy>, name: String, text: String) -> Result<()> {
@@ -351,10 +377,7 @@ impl State {
                     .cloned()
                     .ok_or_else(|| json!({"code":-32001,"message":"Unknown task"}))?;
                 if method == "CancelTask" {
-                    if !task.running() {
-                        return Err(json!({"code":-32002,"message":"Task already finished"}));
-                    }
-                    task.cancel.send_replace(true);
+                    return task.cancel_and_wait(CANCEL_WAIT).await;
                 }
                 Ok(task.status.borrow().clone())
             }
@@ -402,5 +425,63 @@ impl State {
             Ok(())
         });
         Ok(registry.tasks.back().expect("inserted task").clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn working_task() -> Task {
+        let task = Task {
+            id: "task".into(),
+            context: "context".into(),
+            message_id: "message".into(),
+            status: watch::channel(Value::Null).0,
+            cancel: watch::channel(false).0,
+        };
+        task.status.send_replace(task.snapshot(WORKING));
+        task
+    }
+
+    async fn publish_after_cancel(task: &Task, terminal: &str) {
+        let mut request = task.cancel.subscribe();
+        timeout(Duration::from_secs(1), request.wait_for(|cancel| *cancel))
+            .await
+            .unwrap()
+            .unwrap();
+        task.status.send_replace(task.snapshot(terminal));
+    }
+
+    #[tokio::test]
+    async fn cancel_returns_confirmed_canceled_snapshot() {
+        let task = working_task();
+        let (reply, ()) = tokio::join!(
+            task.cancel_and_wait(Duration::from_secs(1)),
+            publish_after_cancel(&task, CANCELED),
+        );
+        assert_eq!(reply.unwrap(), task.snapshot(CANCELED));
+    }
+
+    #[tokio::test]
+    async fn cancel_reports_not_cancelable_if_completion_wins() {
+        let task = working_task();
+        let (reply, ()) = tokio::join!(
+            task.cancel_and_wait(Duration::from_secs(1)),
+            publish_after_cancel(&task, COMPLETED),
+        );
+        assert_eq!(reply.unwrap_err()["code"], -32002);
+        assert_eq!(*task.status.borrow(), task.snapshot(COMPLETED));
+    }
+
+    #[tokio::test]
+    async fn cancel_wait_timeout_does_not_terminalize_task() {
+        let task = working_task();
+        let error = task.cancel_and_wait(Duration::ZERO).await.unwrap_err();
+        assert_eq!(error["code"], -32000);
+        assert_eq!(error["data"][0]["reason"], "CANCELLATION_WAIT_TIMEOUT");
+        assert!(task.running());
+        publish_after_cancel(&task, CANCELED).await;
+        assert_eq!(*task.status.borrow(), task.snapshot(CANCELED));
     }
 }

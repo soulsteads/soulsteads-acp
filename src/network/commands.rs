@@ -16,11 +16,15 @@ pub(super) enum Input<'a> {
 }
 
 pub(super) fn input(blocks: &[Value]) -> Input<'_> {
+    scoped_input(blocks, false)
+}
+
+fn scoped_input(blocks: &[Value], managed: bool) -> Input<'_> {
     match blocks {
-        [block] => block_input(block),
+        [block] => block_input(block, managed),
         _ if blocks
             .iter()
-            .any(|block| !matches!(block_input(block), Input::Ordinary)) =>
+            .any(|block| !matches!(block_input(block, managed), Input::Ordinary)) =>
         {
             Input::Invalid
         }
@@ -28,7 +32,7 @@ pub(super) fn input(blocks: &[Value]) -> Input<'_> {
     }
 }
 
-fn block_input(block: &Value) -> Input<'_> {
+fn block_input(block: &Value, managed: bool) -> Input<'_> {
     let Some(original) = block["text"].as_str().filter(|_| block["type"] == "text") else {
         return Input::Ordinary;
     };
@@ -40,7 +44,7 @@ fn block_input(block: &Value) -> Input<'_> {
     let (name, argument) = text
         .split_once(' ')
         .map_or((text, ""), |(name, arg)| (name, arg.trim_matches(' ')));
-    if !command_shaped(name) {
+    if !command_shaped(name, managed) {
         if !original.chars().any(forbidden) {
             return Input::Ordinary;
         }
@@ -64,7 +68,7 @@ fn block_input(block: &Value) -> Input<'_> {
                 }
             })
             .collect();
-        return if command_shaped(candidate.split(' ').next().unwrap_or("")) {
+        return if command_shaped(candidate.split(' ').next().unwrap_or(""), managed) {
             Input::Invalid
         } else {
             Input::Ordinary
@@ -76,10 +80,9 @@ fn block_input(block: &Value) -> Input<'_> {
     Input::Command { name, argument }
 }
 
-fn command_shaped(name: &str) -> bool {
-    command_token(name)
-        || (!name.contains('/')
-            && reserved(name.split(|ch| !command_char(ch)).next().unwrap_or("")))
+fn command_shaped(name: &str, managed: bool) -> bool {
+    let prefix = name.split(|ch| !command_char(ch)).next().unwrap_or("");
+    command_token(name) || (!name.contains('/') && reserved(prefix, managed))
 }
 
 fn forbidden(ch: char) -> bool {
@@ -106,7 +109,7 @@ pub(super) fn native_name(name: &str) -> bool {
     name.len() <= 48
         && command_token(name)
         && !name.bytes().any(|b| b.is_ascii_uppercase())
-        && (!reserved(name) || name == "compact")
+        && (!reserved(name, false) || name == "compact")
 }
 
 pub(super) fn backend_name(name: &str) -> bool {
@@ -116,13 +119,19 @@ pub(super) fn backend_name(name: &str) -> bool {
         && !matches!(name, "list" | "status" | "start" | "stop" | "restart")
 }
 
-fn reserved(name: &str) -> bool {
-    [
-        "backend", "handoff", "config", "help", "status", "model", "mode", "cancel", "retry",
-        "compact",
-    ]
-    .iter()
-    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+pub(super) fn registry_command(name: &str) -> bool {
+    ["backend", "handoff", "config"]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+fn reserved(name: &str, managed: bool) -> bool {
+    (managed && registry_command(name))
+        || [
+            "help", "status", "model", "mode", "cancel", "retry", "compact",
+        ]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
 #[derive(Default)]
@@ -139,13 +148,23 @@ impl Catalog {
         }
     }
 
+    pub(super) fn is_managed(&self) -> bool {
+        self.managed
+    }
+
+    pub(super) fn input<'a>(&self, blocks: &'a [Value]) -> Input<'a> {
+        scoped_input(blocks, self.managed)
+    }
+
     pub(super) fn replace_native(&mut self, update: &Value, policy: &Controls) {
         self.native.clear();
         if let Some(available) = update["availableCommands"].as_array() {
             let mut seen = BTreeSet::new();
             for command in available {
                 let Some(name) = command["name"].as_str().filter(|name| {
-                    native_name(name) && policy.native_commands.iter().any(|entry| entry == name)
+                    native_name(name)
+                        && !(self.managed && registry_command(name))
+                        && policy.native_commands.iter().any(|entry| entry == name)
                 }) else {
                     continue;
                 };
@@ -231,6 +250,7 @@ mod tests {
             "/srv/work/models",
             "\"/retry\"",
             "/model/inputs",
+            "/config.json",
         ] {
             let block = Value::from(serde_json::json!({"type":"text","text":text}));
             assert!(matches!(input(&[block]), Input::Ordinary), "{text:?}");
@@ -243,6 +263,39 @@ mod tests {
                 argument: "lab/b"
             }
         ));
+    }
+
+    #[test]
+    fn legacy_catalog_keeps_native_registry_command_names() {
+        let names = ["config", "backend", "handoff"];
+        let controls = Controls {
+            normalized_commands: true,
+            native_commands: names.map(str::to_owned).to_vec(),
+            ..Controls::default()
+        };
+        let update = Value::from(serde_json::json!({
+            "availableCommands": names.map(|name| serde_json::json!({
+                "name": name,
+                "description": "Native command"
+            }))
+        }));
+        let mut catalog = Catalog::default();
+        catalog.replace_native(&update, &controls);
+        for name in names {
+            assert_eq!(
+                catalog.entries(false, false, false).get(name),
+                Some(&"Native command"),
+                "{name}"
+            );
+            assert!(catalog.native_offered(name));
+        }
+
+        let mut catalog = Catalog::managed();
+        catalog.replace_native(&update, &controls);
+        for name in names {
+            assert!(!catalog.native_offered(name));
+            assert_ne!(catalog.entries(false, false, true)[name], "Native command");
+        }
     }
 
     #[test]

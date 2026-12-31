@@ -17,6 +17,7 @@ use super::{NetworkError, Result};
 
 const MAX_CONFIG: usize = 64 * 1024;
 const MAX_PEM: usize = 256 * 1024;
+const INVALID_NATIVE_COMMANDS: &str = "invalid operator native command allowlist";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +113,14 @@ impl ServeFile {
                 if !super::commands::backend_name(name) {
                     return Err(NetworkError::Configuration("invalid backend name"));
                 }
+                if backend
+                    .controls
+                    .native_commands
+                    .iter()
+                    .any(|name| super::commands::registry_command(name))
+                {
+                    return Err(NetworkError::Configuration(INVALID_NATIVE_COMMANDS));
+                }
                 backend.controls.normalized_commands = true;
             }
         }
@@ -141,9 +150,7 @@ impl Controls {
                 .iter()
                 .any(|name| !super::commands::native_name(name))
         {
-            return Err(NetworkError::Configuration(
-                "invalid operator native command allowlist",
-            ));
+            return Err(NetworkError::Configuration(INVALID_NATIVE_COMMANDS));
         }
         Ok(())
     }
@@ -156,6 +163,54 @@ impl Controls {
         self.config_options
             .get(config)
             .is_some_and(|values| values.iter().any(|allowed| allowed == value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_profile_allows_native_registry_command_names() {
+        let controls = json!({
+            "normalized_commands": true, "native_commands": ["config", "backend", "handoff"]
+        });
+        let mut profile: ServeFile = serde_json::from_value(json!({
+            "workspace": "/work", "program": "/usr/bin/true", "controls": controls
+        }))
+        .unwrap();
+        profile.prepare().unwrap();
+        profile.backends[profile.default_name()]
+            .controls
+            .validate_commands()
+            .unwrap();
+    }
+
+    #[test]
+    fn named_registry_reserves_its_builtin_command_names() {
+        for name in ["config", "backend", "handoff"] {
+            let mut profile: ServeFile = serde_json::from_value(json!({
+                "workspace": "/work", "default_backend": "agent", "backends": {
+                    "agent": {"program": "/usr/bin/true", "controls": {"native_commands": [name]}}
+                }
+            }))
+            .unwrap();
+            let result = profile.prepare().and_then(|()| {
+                profile.backends[profile.default_name()]
+                    .controls
+                    .validate_commands()
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(NetworkError::Configuration(
+                        "invalid operator native command allowlist"
+                    ))
+                ),
+                "{name}: {result:?}"
+            );
+        }
     }
 }
 

@@ -252,7 +252,11 @@ The public loopback card is at `/.well-known/agent-card.json`. POST to
 ```
 
 Use `result.task.id` as `params.id` for `GetTask` or `CancelTask`.
-Poll until terminal. A cancellation request can race with completion.
+`CancelTask` returns a canceled task once the worker confirms cancellation.
+If the task already finished or completion wins the race, the request is
+refused. If cancellation is still unconfirmed after seven seconds, the
+response is `CANCELLATION_WAIT_TIMEOUT`; use `GetTask` with the same ID to
+check the outcome.
 With blocking delivery, a seven-second wait can return
 `BLOCKING_WAIT_TIMEOUT`. Read `error.data[0].metadata.taskId` and follow
 the same task. Never resubmit an uncertain request.
