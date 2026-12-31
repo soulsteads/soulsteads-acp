@@ -9,7 +9,7 @@ use super::{
     NetworkError, Result,
     config::{Backend, ServeFile},
     json::Value,
-    rpc::{self, Route, Session},
+    rpc::{self, PermissionPolicy, Route, Session},
     server::{OwnedChild, STARTUP},
     transport_write,
 };
@@ -60,11 +60,24 @@ impl Worker {
     }
 
     async fn receive(&mut self, profile: &Backend, line: &str) -> Result<Vec<Value>> {
+        self.receive_with_policy(
+            profile,
+            line,
+            PermissionPolicy::Interactive {
+                allow: profile.allow_approval,
+            },
+        )
+        .await
+    }
+
+    async fn receive_with_policy(
+        &mut self,
+        profile: &Backend,
+        line: &str,
+        policy: PermissionPolicy,
+    ) -> Result<Vec<Value>> {
         let mut messages = Vec::new();
-        for route in self
-            .session
-            .child(line, profile.allow_approval, &profile.controls)?
-        {
+        for route in self.session.child(line, policy, &profile.controls)? {
             messages.extend(self.deliver(route).await?);
         }
         Ok(messages)
@@ -123,7 +136,7 @@ impl<'a> Router<'a> {
         if config.default_backend.is_some() {
             let mut session = Session::managed(Uuid::new_v4().to_string());
             session.choices = config.backends.keys().cloned().collect();
-            session.initial_backend = config.default_backend.clone();
+            session.backend = config.default_backend.clone();
             session
         } else {
             Session::new(
@@ -137,7 +150,7 @@ impl<'a> Router<'a> {
     pub(super) fn start(config: &'a ServeFile, mut session: Session) -> Result<Self> {
         session.choices.clear();
         let active = session
-            .initial_backend
+            .backend
             .clone()
             .unwrap_or_else(|| config.default_name().to_owned());
         session.bindings = config.backends[&active].bindings.clone();
@@ -339,6 +352,7 @@ impl<'a> Router<'a> {
                 }
             };
             // Never expand image support beyond the connection handshake.
+            worker.session.backend = Some(name.to_owned());
             worker.session.image &= negotiated;
             worker.session.seen.clear();
             if let Some(previous) = self.workers.insert(name.to_owned(), worker) {
@@ -364,7 +378,7 @@ impl<'a> Router<'a> {
 }
 
 impl Worker {
-    /// A2A peers have no interactive approval channel. Cancel every callback.
+    /// A2A peers have no interactive approval channel. Deny every request.
     pub(super) async fn peer_turn(
         &mut self,
         profile: &Backend,
@@ -395,13 +409,8 @@ impl Worker {
                 }
                 line = self.stdout.next() => {
                     let line = line.ok_or(NetworkError::Closed)??;
-                    for message in self.receive(profile, &line).await? {
-                        if message["method"] == "session/request_permission" {
-                            let mut deny = Value::from(json!({"jsonrpc":"2.0","result":{"outcome":{"outcome":"cancelled"}}}));
-                            deny["id"] = message["id"].clone();
-                            let route = self.session.client_value(deny, workspace)?;
-                            self.deliver(route).await?;
-                        } else if message.get("method").is_none() {
+                    for message in self.receive_with_policy(profile, &line, PermissionPolicy::Unattended).await? {
+                        if message.get("method").is_none() {
                             return match message["result"]["stopReason"].as_str() {
                                 Some("end_turn") => self.session.reply_text.take().filter(|s| !s.trim().is_empty())
                                     .map(Some).ok_or(NetworkError::Protocol),

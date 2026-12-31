@@ -100,7 +100,50 @@ The service republishes commands and settings on selection. Use `/mode`
 for the current choices if an editor caches the initial mode list. Inline
 images require support in both the initial handshake and the active backend.
 The service never enables client filesystem, terminal or MCP access.
-Set `allow_approval` on individual profiles to permit one-time approvals.
+
+## Review a tool request
+
+A named backend can ask for permission during a turn over stdio, WebSocket
+or Streamable HTTP. Set `"allow_approval": true` only on profiles where the
+client should be able to grant access. With the default value of `false`,
+the service offers only denial or cancels if the harness has no one-time
+denial. The harness still decides which operations require a prompt.
+
+When your client receives `session/request_permission`, show the backend
+from `params._meta["soulsteads-acp/backend"]` and the operation from
+`params.toolCall`. Review the arguments and any diff before deciding.
+The service preserves the tool details. Treat them as untrusted and avoid
+logging private inputs.
+
+| Choice | ACP kind | Public option ID | What the harness receives |
+| --- | --- | --- | --- |
+| Approve once | `allow_once` | `allow-once` | Its original one-time allow ID, if the profile and harness both permit it |
+| Deny once | `reject_once` | `reject-once` | Its original one-time reject ID, or cancellation if absent |
+| Dismiss | — | — | ACP cancellation, which can stop the turn |
+
+Reply using the callback's exact JSON-RPC ID and an offered option. For
+example, to deny a request with ID `6de8467d-5919-4795-869f-469541a1a22e`,
+send the following response on the same connection.
+
+```json
+{"jsonrpc":"2.0","id":"6de8467d-5919-4795-869f-469541a1a22e","result":{"outcome":{"outcome":"selected","optionId":"reject-once"}}}
+```
+
+Each ID works once, for at most 90 seconds and only during the originating
+turn. The client or harness can time out sooner. Never replay a response.
+Agent Messaging handles its own approval buttons and commands. For example,
+on [Telegram](https://github.com/soulsteads/soulsteads-agent-messaging/blob/main/docs/TELEGRAM.md#approve-or-deny-a-tool-request),
+enable `telegram.interactivePermissions` for supported shell requests and use
+the button or `/approve <id>` or `/deny <id>` from the notice. The service's
+90-second limit applies even if the chat notice lasts longer. Sending a new
+prompt to ACP cannot answer a callback.
+
+The service never offers persistent grants or denials. It cancels ambiguous
+binary requests, including duplicate IDs across one-time and persistent
+choices. Pi selection menus retain their named options. Choose a specific
+entry or dismiss the menu. The single-program configuration keeps its native
+one-time IDs. Rust callers can [use the same decision handler](CLIENT-GUIDE.md#review-permissions)
+for local and network clients.
 
 ## Connect Agent Messaging over the network
 

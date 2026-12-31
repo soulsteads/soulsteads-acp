@@ -1,7 +1,7 @@
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use soulsteads_acp::{
-    Permissions, TextMode,
+    PermissionDecision, Permissions, TextMode,
     network::{Endpoint, NetworkClient},
     protocol::{PermissionOptionId, SessionId, StopReason},
 };
@@ -637,14 +637,14 @@ async fn main() {
     })
     .await
     .expect("stdio child did not finish cooperative shutdown");
-    let approve = Permissions::new(|request| async move {
+    let approve = Permissions::once(|request| async move {
         assert!(
             !request
                 .options
                 .iter()
                 .any(|option| option.option_id == PermissionOptionId::new("always"))
         );
-        Some(PermissionOptionId::new("yes"))
+        PermissionDecision::ApproveOnce
     });
     let client = NetworkClient::connect(
         settings.endpoint(&address),
