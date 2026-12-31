@@ -15,6 +15,27 @@ run --entrypoint sh "$image" -ec '
     test "$(id -u)" = 10001 && test -w /data && test -r /usr/share/doc/soulsteads-acp/NOTICE
 '
 run "$image" --version
+# Exercise the documented stdin-based private provisioning in the fresh volume.
+run -i --entrypoint sh "$image" -ec 'umask 077; set -C; cat > /data/client.json' <<'JSON'
+{"endpoint":"ws://127.0.0.1:17413/acp","token_file":"/data/bearer"}
+JSON
+head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n" |
+    run -i --entrypoint sh "$image" -ec 'umask 077; set -C; cat > /data/bearer'
+run --entrypoint sh "$image" -ec '
+    for file in /data/client.json /data/bearer; do
+        test "$(stat -c "%u:%g:%a:%h" "$file")" = 10001:10001:600:1
+    done
+'
+if printf "%s\n" "replacement must not be written" |
+    run -i --entrypoint sh "$image" -ec 'umask 077; set -C; cat > /data/client.json' >/dev/null 2>&1; then
+    echo "Provisioning replaced an existing client config" >&2
+    exit 1
+fi
+if printf "%s\n" "replacement must not be written" |
+    run -i --entrypoint sh "$image" -ec 'umask 077; set -C; cat > /data/bearer' >/dev/null 2>&1; then
+    echo "Provisioning replaced an existing bearer" >&2
+    exit 1
+fi
 run --entrypoint sh "$image" -ec '
     umask 077
     printf "%s\n" "not a JSON document" > /data/server.json
@@ -26,7 +47,6 @@ fi
 run -i --entrypoint bash "$image" -se <<'CONTAINER'
 set -euo pipefail
 umask 077
-head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n" > /data/bearer
 printf '%064d\n' 0 > /data/wrong-bearer
 cat > /data/fixture-acp <<'FIXTURE'
 #!/bin/sh
@@ -50,7 +70,6 @@ done
 FIXTURE
 chmod 0700 /data/fixture-acp
 printf '%s\n' '{"listen":"127.0.0.1:17413","token_file":"/data/bearer","workspace":"/data/workspace","program":"/data/fixture-acp"}' > /data/server.json
-printf '%s\n' '{"endpoint":"ws://127.0.0.1:17413/acp","token_file":"/data/bearer"}' > /data/client.json
 printf '%s\n' '{"endpoint":"ws://127.0.0.1:17413/acp","token_file":"/data/wrong-bearer"}' > /data/wrong-client.json
 soulsteads-acp serve --config /data/server.json &
 listener=$!
