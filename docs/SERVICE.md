@@ -76,7 +76,8 @@ the original public session ID. Wait for the reply before the next turn.
 | `/backend` or `/backend list` | Show configured names and which processes this connection has started. |
 | `/backend status` | Show the active backend. |
 | `/backend start pi` | Start Pi and negotiate a session without changing selection. |
-| `/backend pi` | Switch to Pi, starting it if needed. Switching back returns to its live session. |
+| `/backend pi` or `/backend pi --carry` | Switch to Pi and include recent context on the next text prompt. |
+| `/backend pi --no-carry` | Switch to Pi and skip earlier shared context. |
 | `/backend stop pi` | Stop an inactive Pi and discard its live session. |
 | `/backend restart pi` | Start a fresh session, replace the old one and keep the selection. The two processes briefly overlap. |
 | `/handoff pi` | Switch to Pi and ask it to review the previous backend's most recent complete text reply. This submits a model prompt. |
@@ -86,10 +87,6 @@ the original public session ID. Wait for the reply before the next turn.
 Changes are refused during an active operation. For cancellation, wait for the
 turn result. An unsuccessful startup leaves the selection unchanged. Stopping
 a process does not erase files, undo tool calls or remove native records.
-Switching sends no transcript. A handoff includes up to 64 KiB of completed
-assistant text, excludes tool events and thoughts, and refuses incomplete or
-oversized replies. Review the text and destination before sending it.
-The receiving harness has its own tools and can act on untrusted content.
 
 Each backend has its own [operator controls](NETWORK.md#normalized-session-commands).
 For example, add `"controls":{"modes":["plan"],"config_options":{"effort":["low","high"]}}`
@@ -100,6 +97,47 @@ The service republishes commands and settings on selection. Use `/mode`
 for the current choices if an editor caches the initial mode list. Inline
 images require support in both the initial handshake and the active backend.
 The service never enables client filesystem, terminal or MCP access.
+
+## Continue a conversation on another backend
+
+On a live ACP connection, send these messages one at a time.
+
+```text
+The project is called Snowdrop. Suggest two names for its first milestone.
+/backend pi
+Which of those names would you choose, and why?
+/backend soulsteads
+Use that choice in a short release note.
+```
+
+The service confirms each switch without calling a model. It adds recent
+conversation excerpts to the next ordinary text prompt. When you switch
+back, the original native session receives only the turns it missed.
+Commands such as `/help` and `/model` leave the context ready for the next
+text prompt. Use `/backend pi --no-carry` to skip the earlier excerpts on
+that switch. Pi still has its own native conversation.
+
+**Sharing is on by default for named profiles.** Review which providers can
+receive user text and assistant replies. To isolate a profile, add
+`"share_context": false` inside that backend. It won’t contribute or receive
+excerpts, and the service refuses explicit handoffs involving it. Profiles
+can still access their configured workspace. The service labels history as
+untrusted data. Each backend keeps its own tool and approval policy.
+
+The service keeps up to six completed text turns in memory for this
+connection. Each side of a turn is capped at 1,800 UTF-8 bytes. The newest
+excerpts that fit in 8 KiB of JSON travel with the prompt, labeled by
+backend and role. The service skips incomplete or cancelled turns, non-text
+turns, replies larger than 64 KiB, slash commands, private reasoning, tool
+events and permission callbacks. Text quoted in a visible reply may still
+be included. An image prompt leaves pending context for a later text prompt.
+
+Restarting a backend starts it fresh and skips the earlier excerpts for
+that backend. Disconnecting discards the shared history. A native session
+can still retain prompts it has received, including excerpts. Reattaching
+doesn't restore the service's history. To ask for an immediate review of
+just the last completed reply, use `/handoff pi` instead. It sends up to
+64 KiB and refuses incomplete or oversized replies.
 
 ## Review a tool request
 
@@ -163,7 +201,12 @@ Use `workspace_alias` to map an exact local directory to the remote workspace
 when paths differ. Files are not synchronized.
 
 Messaging handles its own `/backend` menu and closes the previous connection
-when it switches. **Set `"allow_resume": true` inside each named server
+when it switches. Automatic ACP context sharing applies only to switches
+sent to the service within the same connection. For a switch handled by
+Messaging, use its [`/backend NAME --carry` command](https://github.com/soulsteads/soulsteads-agent-messaging/blob/main/docs/guide.md#carry-context-when-switching-backends)
+in an eligible private chat.
+
+**Set `"allow_resume": true` inside each named server
 profile** that should reopen sessions. The [six-backend example](../examples/service.json)
 opts in. The native adapter must also support reattachment and have access
 to its saved session state. Configure each approved Messaging launcher to use the bridge with a different initial selection. Merge this

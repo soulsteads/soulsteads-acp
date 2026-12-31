@@ -61,6 +61,8 @@ pub(super) struct Backend {
     pub(super) a2a: Option<Peer>,
     #[serde(default)]
     pub(super) allow_resume: bool,
+    #[serde(default = "share_by_default")]
+    pub(super) share_context: bool,
     #[serde(skip)]
     pub(super) bindings: Option<Arc<super::rpc::Bindings>>,
 }
@@ -70,6 +72,10 @@ pub(super) struct Backend {
 pub(super) struct Peer {
     pub(super) listen: SocketAddr,
     pub(super) token_file: PathBuf,
+}
+
+fn share_by_default() -> bool {
+    true
 }
 
 impl ServeFile {
@@ -95,6 +101,7 @@ impl ServeFile {
                     controls: self.controls.take().unwrap_or_default(),
                     a2a: None,
                     allow_resume: false,
+                    share_context: false,
                     bindings: None,
                 },
             );
