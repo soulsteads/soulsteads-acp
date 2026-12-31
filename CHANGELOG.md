@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Host named ACP backends over stdio, WebSocket and Streamable HTTPS. Select, start, stop and restart processes per connection.
-- Add explicit reply handoff, normalized configuration controls, initial backend selection for Agent Messaging and optional A2A v1 text tasks on loopback.
+- Add explicit reply handoff, opt-in conversation excerpts on backend switches, normalized configuration controls, initial backend selection for Agent Messaging and optional A2A v1 text tasks on loopback.
 - Let opted-in network profiles reopen an idle native session using the public session ID issued by the same running service.
 
 ## 0.2.1

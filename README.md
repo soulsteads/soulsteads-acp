@@ -8,9 +8,10 @@ Use the [harness service](docs/SERVICE.md) in this source tree to switch
 between Soulsteads Harness, Codex, Claude Code, Pi, OpenCode, Copilot and
 other ACP agents. An editor or Agent Messaging can connect over stdio,
 WebSocket or Streamable HTTPS. On one live ACP connection, `/backend pi`
-[automatically carries recent context](docs/SERVICE.md#continue-a-conversation-on-another-backend)
-into your next text prompt. Use `/backend pi --no-carry` to skip it. You
-can also ask a second agent to review a reply or expose a local A2A peer.
+switches without sharing earlier conversation excerpts. Explicitly choose
+[`/backend pi --carry`](docs/SERVICE.md#continue-a-conversation-on-another-backend)
+to include recent context in your next text prompt, if both profiles permit it.
+You can also ask a second agent to review a reply or expose a local A2A peer.
 
 On Unix, save a [private profile](docs/SERVICE.md#try-a-local-session) and
 replace its example paths. From the repository root, try a local session:

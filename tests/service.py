@@ -208,7 +208,7 @@ def exercise(child, workspace, first="alpha"):
     assert f"{first} 1 hello" in prompt(11, "/handoff " + other)
     assert prompt(12, "again") == f"{other} 2 again"
     assert history(other) == []  # Explicit review did not queue another copy.
-    assert "Recent context" in prompt(13, "/backend " + first)
+    assert "Recent context" in prompt(13, "/backend " + first + " --carry")
     assert prompt(14, "back") == f"{first} 2 back"
     assert history(first) == [dict(backend=other, user="again", assistant=f"{other} 2 again")]
     prompt(15, "/backend stop " + first, error=True)
@@ -289,7 +289,7 @@ def exercise(child, workspace, first="alpha"):
     send(method="session/cancel", params=dict(sessionId=sid))
     assert read()["result"]["stopReason"] == "cancelled"
     prompt(55, "/backend broken", error=True)
-    assert "Recent context" in prompt(56, "/backend beta")
+    assert "Recent context" in prompt(56, "/backend beta --carry")
     prompt(57, "/help")
     assert prompt(58, "continue") == "beta 1 continue"
     assert history("beta") == [dict(backend="alpha", user="remember", assistant="blue harbor")]
@@ -308,9 +308,29 @@ def exercise(child, workspace, first="alpha"):
     assert prompt(67, "isolated") == "private 1 isolated"
     assert history("private") == []
     prompt(68, "/handoff alpha", error=True)
-    prompt(69, "/backend alpha")
-    assert prompt(70, "next") == "alpha 5 next"
-    assert history("alpha") == [dict(backend="beta", user="separate", assistant="beta 3 separate")]
+    prompt(69, "/backend alpha --carry", error=True)
+    assert "Active backend: private" in prompt(70, "/backend status")
+    assert "Skipped prior conversation context" in prompt(71, "/backend alpha")
+    assert prompt(72, "next") == "alpha 5 next"
+    assert history("alpha") == []
+
+    # Eligible profiles still require fresh explicit carry consent for each switch.
+    assert "Skipped prior conversation context" in prompt(73, "/backend beta")
+    assert prompt(74, "unshared marker") == "beta 4 unshared marker"
+    assert history("beta") == []
+    assert "Skipped prior conversation context" in prompt(75, "/backend alpha")
+    assert prompt(76, "default separate") == "alpha 6 default separate"
+    assert history("alpha") == []
+    assert "Recent context" in prompt(77, "/backend beta --carry")
+    assert prompt(78, "consented one") == "beta 5 consented one"
+    assert history("beta") == [dict(backend="alpha", user="default separate",
+                                    assistant="alpha 6 default separate")]
+    assert prompt(79, "consented next") == "beta 6 consented next"
+    assert history("beta") == []
+    assert "Recent context" in prompt(80, "/backend alpha --carry")
+    assert "Skipped prior conversation context" in prompt(81, "/backend alpha")
+    assert prompt(82, "revoked carry") == "alpha 7 revoked carry"
+    assert history("alpha") == []
 
 
 def reconnect(client, workspace):
@@ -437,6 +457,7 @@ def run(root):
     token_file = private(root / "token", token)
     profiles = {name: dict(program=sys.executable, args=[str(Path(__file__).resolve()), "--fixture"],
                            env=dict(PROFILE=name)) for name in ("alpha", "beta", "broken", "private")}
+    profiles["alpha"]["share_context"] = True
     profiles["private"]["share_context"] = False
     profiles["alpha"]["controls"] = dict(modes=["plan"], config_options=dict(effort=["low", "high"]))
     profiles["beta"]["allow_approval"] = True
