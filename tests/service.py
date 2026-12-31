@@ -1,0 +1,295 @@
+"""Black-box ACP routing, TLS bridge and A2A v1 checks with disposable profiles."""
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from urllib.parse import urlsplit
+
+
+def fixture():
+    name = os.environ["PROFILE"]
+    if name == "broken":
+        return
+    sid = str(uuid.uuid4())
+    count = 0
+    settings = [dict(id="effort", name="Effort", type="select", currentValue="low",
+                     options=[dict(value=v, name=v) for v in ("low", "high", "max")])]
+
+    def emit(**fields):
+        print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+
+    def update(**fields):
+        emit(method="session/update", params=dict(sessionId=sid, update=fields))
+
+    def finish(text):
+        update(sessionUpdate="agent_message_chunk", content=dict(type="text", text=text))
+        emit(id=turn, result=dict(stopReason="end_turn"))
+
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request.get("method")
+        params = request.get("params", {})
+        if method == "initialize":
+            assert "_meta" not in params
+            emit(id=request["id"], result=dict(protocolVersion=1, agentCapabilities={}))
+        elif method == "session/new":
+            assert params == dict(cwd=os.getcwd(), mcpServers=[])
+            modes = dict(currentModeId="plan", availableModes=[dict(id="plan", name="Plan")])
+            emit(id=request["id"], result=dict(sessionId=sid, modes=modes, configOptions=settings))
+        elif method == "session/set_config_option":
+            assert params == dict(sessionId=sid, configId="effort", value="high")
+            settings[0]["currentValue"] = "high"
+            emit(id=request["id"], result=dict(configOptions=settings))
+        elif method == "session/prompt":
+            assert params["sessionId"] == sid
+            turn = request["id"]
+            count += 1
+            text = params["prompt"][0]["text"]
+            if text.endswith("wait"):
+                if text.startswith("A2A task"):
+                    Path("peer-started").touch()
+                continue
+            if text.endswith("approval"):
+                options = [dict(optionId="yes", kind="allow_once", name="Allow"),
+                           dict(optionId="no", kind="reject_once", name="Reject")]
+                emit(id=42, method="session/request_permission",
+                     params=dict(sessionId=sid, options=options, toolCall=dict(toolCallId="t")))
+            else:
+                finish(f"{name} {count} {text}")
+        elif method == "session/cancel":
+            assert params["sessionId"] == sid
+            emit(id=turn, result=dict(stopReason="cancelled"))
+        else:
+            assert not method and request["id"] == 42
+            finish(request["result"]["outcome"].get("optionId", "denied"))
+    Path(f"{name}.closed").touch()
+
+
+def private(path, data):
+    path.write_text(data if isinstance(data, str) else json.dumps(data))
+    path.chmod(0o600)
+    return str(path)
+
+
+@contextlib.contextmanager
+def process(*args):
+    child = subprocess.Popen([sys.argv[1], *args], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        yield child
+    finally:
+        if args[0] == "serve":
+            child.terminate()
+        else:
+            child.stdin.close()
+        try:
+            child.wait(20)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        assert child.returncode == 0, child.stderr.read()
+
+
+def exercise(child, workspace, first="alpha"):
+    def send(**fields):
+        print(json.dumps(dict(jsonrpc="2.0", **fields)), file=child.stdin, flush=True)
+
+    def read():
+        line = child.stdout.readline()
+        assert line, child.stderr.read()
+        return json.loads(line)
+
+    def prompt(i, text, error=False, pending=False):
+        send(id=i, method="session/prompt", params=dict(sessionId=sid, prompt=[dict(type="text", text=text)]))
+        if pending:
+            return
+        return result(i, error)
+
+    def result(i, error=False):
+        text = ""
+        while True:
+            msg = read()
+            if "method" not in msg:
+                assert msg["id"] == i and ("error" in msg) == error, msg
+                if not error:
+                    assert msg["result"]["stopReason"] == "end_turn", msg
+                return text
+            assert msg["params"]["sessionId"] == sid and msg["method"] == "session/update"
+            update = msg["params"]["update"]
+            if update["sessionUpdate"] == "agent_message_chunk":
+                text += update["content"]["text"]
+
+    send(id=1, method="initialize", params=dict(protocolVersion=1))
+    assert read()["result"]["_meta"]["soulsteads-acp/backend"] == first
+    send(id=2, method="session/new", params=dict(cwd=str(workspace), mcpServers=[]))
+    sid = read()["result"]["sessionId"]
+    assert "/backend" in prompt(3, "/help")
+    assert f"Active backend: {first}" in prompt(4, "/backend list")
+    assert prompt(5, "hello") == f"{first} 1 hello"
+    other = "beta" if first == "alpha" else "alpha"
+    prompt(6, "/backend unknown", error=True)
+    prompt(7, "/backend broken", error=True)
+    assert first in prompt(8, "/backend status")
+    prompt(9, "/backend start " + other)
+    assert f"{other} (running)" in prompt(10, "/backend")
+    assert f"{first} 1 hello" in prompt(11, "/handoff " + other)
+    assert prompt(12, "again") == f"{other} 2 again"
+    prompt(13, "/backend " + first)
+    assert prompt(14, "back") == f"{first} 2 back"
+    prompt(15, "/backend stop " + first, error=True)
+    prompt(16, "/backend stop " + other)
+    assert f"{other} (stopped)" in prompt(17, "/backend")
+    prompt(18, "/backend restart " + first)
+    assert prompt(19, "clean") == f"{first} 1 clean"
+    prompt(20, "wait", pending=True)
+    prompt(21, "/backend " + other, error=True)
+    send(method="session/cancel", params=dict(sessionId=sid))
+    assert read() == dict(jsonrpc="2.0", id=20, result=dict(stopReason="cancelled"))
+    prompt(22, "/handoff " + other, error=True)
+    prompt(23, "/backend alpha")
+    assert "/mode" in prompt(24, "/help")
+    prompt(25, "approval", pending=True)
+    approval = read()
+    assert len(approval["params"]["options"]) == 1
+    send(id=approval["id"], result=dict(outcome=dict(outcome="selected", optionId="yes")))
+    assert result(25) == "denied"
+    prompt(26, "/backend beta")
+    assert "/mode" not in prompt(27, "/help")
+    prompt(28, "approval", pending=True)
+    current = read()
+    assert current["params"]["sessionId"] == sid and current["id"] != approval["id"]
+    send(id=approval["id"], result=dict(outcome=dict(outcome="selected", optionId="yes")))
+    send(id=current["id"], result=dict(outcome=dict(outcome="selected", optionId="no")))
+    assert result(28) == "no"
+    prompt(29, "/config effort high", error=True)
+    prompt(30, "/backend alpha")
+    assert "effort = low" in prompt(31, "/config")
+    prompt(32, "/config effort max", error=True)
+    assert "effort = high" in prompt(33, "/config effort high")
+    prompt(34, "/backend beta")
+    prompt(35, "/backend stop alpha")
+    prompt(36, "/backend alpha")
+    assert "effort = low" in prompt(37, "/config")
+
+
+def peer(url, token, wrong, workspace):
+    card = http.client.HTTPConnection(urlsplit(url).netloc, timeout=5)
+    card.request("GET", "/.well-known/agent-card.json")
+    assert json.loads(card.getresponse().read())["supportedInterfaces"][0]["url"] == url
+    card.close()
+
+    def rpc(method, params, credential=token):
+        conn = http.client.HTTPConnection(urlsplit(url).netloc, timeout=10)
+        body = json.dumps(dict(jsonrpc="2.0", id="r", method=method, params=params))
+        conn.request("POST", "/a2a", body, {"Authorization": "Bearer " + credential,
+                                          "A2A-Version": "1.0", "Content-Type": "application/json"})
+        response = conn.getresponse()
+        data = json.loads(response.read())
+        conn.close()
+        if credential == wrong:
+            assert response.status == 401
+            return
+        assert response.status == 200 and data["id"] == "r", data
+        return data
+
+    def send(text, immediate=False):
+        return dict(message=dict(messageId=str(uuid.uuid4()), role="ROLE_USER",
+                                 parts=[dict(text=text, mediaType="text/plain")]),
+                    configuration=dict(returnImmediately=immediate, historyLength=0,
+                                       acceptedOutputModes=["text/plain"]))
+
+    request = send("work")
+    rpc("SendMessage", request, wrong)
+    task = rpc("SendMessage", request)["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED", task
+    assert task["artifacts"][0]["parts"][0]["text"] == "beta 1 A2A task from a peer:\n\nwork"
+    assert "error" in rpc("SendMessage", request)
+    assert rpc("GetTask", dict(id=task["id"], historyLength=0))["result"] == task
+    denied = rpc("SendMessage", send("approval"))["result"]["task"]
+    assert denied["artifacts"][0]["parts"][0]["text"] == "denied"
+    pending = rpc("SendMessage", send("wait", True))["result"]["task"]
+    assert pending["status"]["state"] == "TASK_STATE_WORKING"
+    key = dict(id=pending["id"])
+    for _ in range(100):
+        if (workspace / "peer-started").exists():
+            break
+        time.sleep(0.05)
+    assert (workspace / "peer-started").exists()
+    rpc("CancelTask", key)
+    for _ in range(100):
+        state = rpc("GetTask", key)["result"]["status"]["state"]
+        if state != "TASK_STATE_WORKING":
+            break
+        time.sleep(0.05)
+    assert state == "TASK_STATE_CANCELED"
+
+
+def run(root):
+    workspace = root / "work"
+    workspace.mkdir()
+    token, other = secrets.token_hex(24), secrets.token_hex(24)
+    token_file = private(root / "token", token)
+    profiles = {name: dict(program=sys.executable, args=[str(Path(__file__).resolve()), "--fixture"],
+                           env=dict(PROFILE=name)) for name in ("alpha", "beta", "broken")}
+    profiles["alpha"]["controls"] = dict(modes=["plan"], config_options=dict(effort=["low", "high"]))
+    profiles["beta"]["allow_approval"] = True
+    config = dict(workspace=str(workspace), default_backend="alpha", backends=profiles)
+    path = private(root / "service.json", config)
+    for bad in [dict(config, default_backend="missing"), dict(config, program=sys.executable),
+                dict(config, backends=dict(profiles, stop=profiles["alpha"])),
+                dict(config, backends=dict(profiles, unsafe=dict(program=str(workspace / "unsafe"))))]:
+        run = subprocess.run([sys.argv[1], "stdio", "--config", private(root / "bad.json", bad)],
+                             input=b"", capture_output=True, timeout=5)
+        assert run.returncode != 0
+
+    with process("stdio", "--config", path) as child:
+        exercise(child, workspace)
+    assert all((workspace / f"{name}.closed").is_file() for name in ("alpha", "beta"))
+
+    cert, key = str(root / "cert.pem"), str(root / "key.pem")
+    cfg = private(root / "tls.cnf", """[req]
+prompt=no
+distinguished_name=dn
+x509_extensions=ext
+[dn]
+CN=localhost
+[ext]
+subjectAltName=IP:127.0.0.1
+basicConstraints=critical,CA:FALSE
+""")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-config", cfg, "-keyout", key, "-out", cert], check=True, stderr=subprocess.PIPE)
+    os.chmod(key, 0o600)
+    profiles["beta"]["a2a"] = dict(listen="127.0.0.1:0", token_file=private(root / "peer", other))
+    config.update(listen="127.0.0.1:0", token_file=token_file, streamable_http=True,
+                  tls=dict(cert_file=cert, key_file=key))
+    with process("serve", "--config", private(Path(path), config)) as server:
+        address = server.stderr.readline().split()[-1]
+        a2a = server.stderr.readline().split()[-1]
+        peer(a2a, other, token, workspace)
+        for endpoint in [address, address.replace("wss:", "https:")]:
+            client = private(root / "client.json", dict(endpoint=endpoint, token_file=token_file, ca_file=cert))
+            with process("connect", "--config", client, "--backend", "missing") as bad:
+                print(json.dumps(dict(jsonrpc="2.0", id=1, method="initialize",
+                                      params=dict(protocolVersion=1))), file=bad.stdin, flush=True)
+                assert json.loads(bad.stdout.readline())["error"]["code"] == -32602
+            with process("connect", "--config", client, "--backend", "beta") as bridge:
+                exercise(bridge, workspace, "beta")
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--fixture":
+        fixture()
+    else:
+        signal.alarm(90)
+        with tempfile.TemporaryDirectory() as folder:
+            run(Path(folder).resolve())

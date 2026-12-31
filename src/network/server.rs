@@ -11,7 +11,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    process::{Child, ChildStdin, Command},
+    process::{Child, Command},
     signal::unix::{SignalKind, signal},
     sync::{Semaphore, watch},
     task::JoinSet,
@@ -31,8 +31,9 @@ use uuid::Uuid;
 
 use super::{
     NetworkError, Result, config,
-    config::ServeFile,
+    config::{Backend, ServeFile},
     http as http_transport,
+    router::Router,
     rpc::{Route, Session},
     socket_limits, socket_write, transport_write,
 };
@@ -51,11 +52,16 @@ pub(super) struct Policy {
     tls: Option<TlsAcceptor>,
 }
 
-/// Serve one trusted operator profile on its configured ACP endpoint.
+/// Serve the operator's configured ACP endpoint and optional loopback A2A peers.
 pub async fn serve(path: &Path) -> Result<()> {
     let policy = Arc::new(Policy::load(path)?);
-    let listener = TcpListener::bind(policy.config.listen).await?;
+    let listener = TcpListener::bind(policy.config.listen.expect("validated listener")).await?;
+    let peers = super::a2a::Listener::bind(&policy).await?;
     let (stop, _) = watch::channel(false);
+    let mut listeners = JoinSet::new();
+    for peer in peers {
+        listeners.spawn(peer.serve(stop.subscribe()));
+    }
     let http = policy
         .config
         .streamable_http
@@ -74,6 +80,7 @@ pub async fn serve(path: &Path) -> Result<()> {
         tokio::select! {
             _ = term.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),
+            Some(_) = listeners.join_next() => break Err(std::io::Error::other("A2A listener stopped")),
             Some(joined) = connections.join_next() => {
                 report(joined, &mut cleanup_failed);
             }
@@ -100,6 +107,9 @@ pub async fn serve(path: &Path) -> Result<()> {
     while let Some(joined) = connections.join_next().await {
         report(joined, &mut cleanup_failed);
     }
+    while let Some(joined) = listeners.join_next().await {
+        report(joined, &mut cleanup_failed);
+    }
     if let Some(http) = http {
         http.shutdown().await?;
     }
@@ -121,32 +131,68 @@ fn report(
 
 impl Policy {
     fn load(path: &Path) -> Result<Self> {
-        if nix::unistd::geteuid().is_root() {
+        let config = load_profiles(path)?;
+        let listen = config
+            .listen
+            .ok_or(NetworkError::Configuration("missing listener"))?;
+        let file = config
+            .token_file
+            .as_ref()
+            .ok_or(NetworkError::Configuration("missing bearer file"))?;
+        let token = config::token(file, Some(&config.workspace))?;
+        let token = config::token_hash(&token);
+        let tls = config
+            .tls
+            .as_ref()
+            .map(|paths| config::server_tls(paths, &config.workspace, config.streamable_http))
+            .transpose()?
+            .map(TlsAcceptor::from);
+        if tls.is_none() && !listen.ip().is_loopback() {
             return Err(NetworkError::Configuration(
-                "ACP harness service must run as an unprivileged user",
+                "non-loopback ACP listeners require TLS",
             ));
         }
-        let mut config: ServeFile = config::load(path)?;
+        if tls.is_none() && config.streamable_http {
+            return Err(NetworkError::Configuration(
+                "Streamable HTTP requires TLS with HTTP/2",
+            ));
+        }
+        Ok(Self { config, token, tls })
+    }
+}
+
+pub(super) fn load_profiles(path: &Path) -> Result<ServeFile> {
+    if nix::unistd::geteuid().is_root() {
+        return Err(NetworkError::Configuration(
+            "ACP harness service must run as an unprivileged user",
+        ));
+    }
+    let mut file: ServeFile = config::load(path)?;
+    file.prepare()?;
+    let workspace = file.workspace.canonicalize()?;
+    if !file.workspace.is_absolute()
+        || workspace.to_str().is_none()
+        || workspace.parent().is_none()
+        || !workspace.is_dir()
+        || path.canonicalize()?.starts_with(&workspace)
+    {
+        return Err(NetworkError::Configuration(
+            "workspace or profile path is invalid",
+        ));
+    }
+    for config in file.backends.values_mut() {
         config.controls.validate_commands()?;
-        let workspace = config.workspace.canonicalize()?;
         let program = config.program.canonicalize()?;
-        let config_path = path.canonicalize()?;
         let metadata = fs::metadata(&program)?;
-        if !config.workspace.is_absolute()
-            || workspace.to_str().is_none()
-            || workspace.parent().is_none()
-            || !workspace.is_dir()
-            || !config.program.is_absolute()
+        if !config.program.is_absolute()
             || !metadata.is_file()
             || metadata.permissions().mode() & 0o111 == 0
             || metadata.permissions().mode() & 0o6000 != 0
             || program.starts_with(&workspace)
-            || config_path.starts_with(&workspace)
         {
-            return Err(NetworkError::Configuration(
-                "workspace, program, or profile path is invalid",
-            ));
+            return Err(NetworkError::Configuration("program path is invalid"));
         }
+        config.program = program;
         // Do not allow a client-supplied PATH or broad inheritance. An operator
         // may explicitly reference an already injected, process-local variable.
         if config.args.len() > 128
@@ -172,28 +218,9 @@ impl Policy {
             })?;
             config.env.insert(name.clone(), value);
         }
-        config.workspace = workspace;
-        config.program = program;
-        let token = config::token(&config.token_file, Some(&config.workspace))?;
-        let token = config::token_hash(&token);
-        let tls = config
-            .tls
-            .as_ref()
-            .map(|paths| config::server_tls(paths, &config.workspace, config.streamable_http))
-            .transpose()?
-            .map(TlsAcceptor::from);
-        if tls.is_none() && !config.listen.ip().is_loopback() {
-            return Err(NetworkError::Configuration(
-                "non-loopback ACP listeners require TLS",
-            ));
-        }
-        if tls.is_none() && config.streamable_http {
-            return Err(NetworkError::Configuration(
-                "Streamable HTTP requires TLS with HTTP/2",
-            ));
-        }
-        Ok(Self { config, token, tls })
     }
+    file.workspace = workspace;
+    Ok(file)
 }
 
 fn env_name(name: &str) -> bool {
@@ -243,7 +270,7 @@ async fn accept(
         _ = stop.changed() => return Ok(()),
         result = time::timeout(STARTUP, handshake) => result.map_err(|_| NetworkError::Timeout)??,
     };
-    let mut session = Session::new(policy.config.controls.normalized_commands);
+    let mut session = Router::initial(&policy.config);
     let startup = tokio::select! {
         _ = stop.changed() => None,
         result = time::timeout(STARTUP, initialize(&mut socket, &policy.config, &mut session)) => {
@@ -257,43 +284,26 @@ async fn accept(
     let Some(first) = first else {
         return Ok(());
     };
-    let mut process = OwnedChild::start(&policy.config)?;
-    let Some(mut stdin) = process.child.stdin.take() else {
-        return process
-            .finish(std::future::pending())
-            .await
-            .and(Err(NetworkError::Closed));
-    };
-    let Some(stdout) = process.child.stdout.take() else {
-        drop(stdin);
-        return process
-            .finish(std::future::pending())
-            .await
-            .and(Err(NetworkError::Closed));
-    };
-    let mut from_child = wire::incoming(stdout);
+    let mut router = Router::start(&policy.config, session)?;
     let drive = async {
-        transport_write(&mut stdin, &first).await?;
+        router.deliver(Route::Child(first)).await?;
         let idle = time::sleep(IDLE);
         tokio::pin!(idle);
         loop {
-            let deadline = session.deadline();
+            let deadline = router.session().deadline();
             tokio::select! {
                 _ = &mut idle => break Err(NetworkError::Timeout),
                 _ = wait_deadline(deadline) => {
-                    for next in session.expire()? {
-                        dispatch(&mut socket, &mut stdin, next).await?;
+                    for next in router.session_mut().expire()? {
+                        dispatch(&mut socket, router.deliver(next).await?).await?;
                     }
                 }
                 received = socket.next() => {
                     let Some(received) = received else { break Ok(()); };
                     match received.map_err(|_| NetworkError::Closed)? {
                         Message::Text(text) => {
-                            let next = session.client(&text, &policy.config.workspace)?;
-                            dispatch(&mut socket, &mut stdin, next).await?;
-                            for pending in session.cancelled_approvals() {
-                                dispatch(&mut socket, &mut stdin, pending).await?;
-                            }
+                            let next = router.session_mut().client(&text, &policy.config.workspace)?;
+                            dispatch(&mut socket, router.deliver(next).await?).await?;
                         }
                         Message::Ping(_) => super::flush(&mut socket).await?,
                         Message::Close(_) => {
@@ -303,11 +313,9 @@ async fn accept(
                         _ => {}
                     }
                 }
-                line = from_child.next() => {
-                    let Some(line) = line else { break Ok(()); };
-                    for next in session.child(&line?, policy.config.allow_approval, &policy.config.controls)? {
-                        dispatch(&mut socket, &mut stdin, next).await?;
-                    }
+                event = router.next() => {
+                    let Some(messages) = router.receive(event).await? else { break Ok(()); };
+                    dispatch(&mut socket, messages).await?;
                 }
             }
             idle.as_mut().reset(time::Instant::now() + IDLE);
@@ -318,23 +326,17 @@ async fn accept(
         _ = stop.changed() => None,
         result = drive => Some(result),
     };
-    drop(stdin);
-    let drain = async move {
-        // Keep the pipe open and discard trailing output. The child may flush
-        // final updates as it cancels its own runs and stops its MCP servers.
-        while matches!(from_child.next().await, Some(Ok(_))) {}
-    };
     if result.is_none() {
-        let code = if session.has_pending() {
+        let code = if router.session().has_pending() {
             CloseCode::Restart
         } else {
             CloseCode::Away
         };
-        let (_, cleanup) = tokio::join!(service_close(&mut socket, code), process.finish(drain));
+        let (_, cleanup) = tokio::join!(service_close(&mut socket, code), router.finish());
         return cleanup;
     }
     drop(socket);
-    process.finish(drain).await?;
+    router.finish().await?;
     result.unwrap_or(Ok(()))
 }
 
@@ -368,7 +370,7 @@ async fn initialize(
                 Route::Child(value) => return Ok(Some(value)),
                 Route::Client(value) => socket_write(socket, &value).await?,
                 Route::Ignore => {}
-                Route::Control { .. } => return Err(NetworkError::Protocol),
+                Route::Control { .. } | Route::Manage { .. } => return Err(NetworkError::Protocol),
             },
             Message::Ping(_) => super::flush(socket).await?,
             Message::Close(_) => {
@@ -383,17 +385,72 @@ async fn initialize(
 
 async fn dispatch(
     socket: &mut WebSocketStream<Box<dyn WireStream>>,
-    stdin: &mut ChildStdin,
-    message: Route,
+    messages: Vec<super::json::Value>,
 ) -> Result<()> {
-    let (child, updates) = message.split();
-    if let Some(value) = child {
-        transport_write(stdin, &value).await?;
-    }
-    for value in updates {
+    for value in messages {
         socket_write(socket, &value).await?;
     }
     Ok(())
+}
+
+/// Host a local ACP client directly, without opening a network listener.
+pub async fn stdio(path: &Path) -> Result<()> {
+    let config = load_profiles(path)?;
+    let mut session = Router::initial(&config);
+    let mut input = wire::incoming(tokio::io::stdin());
+    let mut output = tokio::io::stdout();
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let first = loop {
+        tokio::select! {
+            _ = term.recv() => return Ok(()),
+            _ = interrupt.recv() => return Ok(()),
+            line = input.next() => {
+                let Some(line) = line else { return Ok(()); };
+                match session.client(&line?, &config.workspace)? {
+                    Route::Child(value) => break value,
+                    Route::Client(value) => transport_write(&mut output, &value).await?,
+                    Route::Ignore => {}
+                    _ => return Err(NetworkError::Protocol),
+                }
+            }
+        }
+    };
+    let mut router = Router::start(&config, session)?;
+    let drive = async {
+        router.deliver(Route::Child(first)).await?;
+        loop {
+            let deadline = router.session().deadline();
+            let messages = tokio::select! {
+                _ = wait_deadline(deadline) => {
+                    let mut messages = Vec::new();
+                    for route in router.session_mut().expire()? {
+                        messages.extend(router.deliver(route).await?);
+                    }
+                    messages
+                }
+                line = input.next() => {
+                    let Some(line) = line else { break Ok(()); };
+                    let route = router.session_mut().client(&line?, &config.workspace)?;
+                    router.deliver(route).await?
+                }
+                event = router.next() => {
+                    let Some(messages) = router.receive(event).await? else { break Ok(()); };
+                    messages
+                }
+            };
+            for message in messages {
+                transport_write(&mut output, &message).await?;
+            }
+        }
+    };
+    let result = tokio::select! {
+        _ = term.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
+        result = drive => result,
+    };
+    router.finish().await?;
+    result
 }
 
 #[allow(clippy::result_large_err)]
@@ -461,11 +518,11 @@ pub(super) struct OwnedChild {
 }
 
 impl OwnedChild {
-    pub(super) fn start(config: &ServeFile) -> Result<Self> {
+    pub(super) fn start(config: &Backend, workspace: &Path) -> Result<Self> {
         let mut command = Command::new(&config.program);
         command
             .args(&config.args)
-            .current_dir(&config.workspace)
+            .current_dir(workspace)
             .env_clear()
             .envs(&config.env)
             .process_group(0)

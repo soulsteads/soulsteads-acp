@@ -47,7 +47,7 @@ impl NetworkClient {
             let (sdk, bridge) = io::duplex(64 * 1024);
             let (sdk_input, sdk_output) = io::split(sdk);
             let (bridge_input, bridge_output) = io::split(bridge);
-            let http = tokio::spawn(http.bridge(endpoint, bridge_input, bridge_output));
+            let http = tokio::spawn(http.bridge(endpoint, bridge_input, bridge_output, None));
             let client = Client::initialize(
                 wire::lines(sdk_input, sdk_output),
                 None,
@@ -182,17 +182,26 @@ async fn dial(endpoint: &Endpoint) -> Result<Socket> {
 
 /// Bridge local ACP v1 stdio to the exact configured WebSocket endpoint.
 pub async fn bridge_stdio(endpoint: Endpoint) -> Result<()> {
+    bridge_backend(endpoint, None).await
+}
+
+/// Request one initial backend before the remote service launches a process.
+pub async fn bridge_backend(endpoint: Endpoint, backend: Option<&str>) -> Result<()> {
+    if backend.is_some_and(|name| !super::commands::backend_name(name)) {
+        return Err(NetworkError::Configuration("invalid backend name"));
+    }
     config::alias(endpoint.workspace_alias.as_ref())?;
     if config::endpoint(&endpoint.endpoint)?.scheme() == "https" {
         return http_client::Client::dial(&endpoint)
             .await?
-            .bridge(endpoint, io::stdin(), io::stdout())
+            .bridge(endpoint, io::stdin(), io::stdout(), backend)
             .await;
     }
     let mut socket = dial(&endpoint).await?;
     let mut input = wire::incoming(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut pending = HashSet::new();
+    let mut expected = backend;
     loop {
         tokio::select! {
             line = input.next() => {
@@ -200,7 +209,7 @@ pub async fn bridge_stdio(endpoint: Endpoint) -> Result<()> {
                     let _ = super::send(&mut socket, Message::Close(None)).await;
                     return Ok(());
                 };
-                match rpc::mapped_line(&line?, endpoint.workspace_alias.as_ref())? {
+                match rpc::mapped_line(&line?, endpoint.workspace_alias.as_ref(), backend)? {
                     Route::Child(value) => {
                         if value["method"].is_string() && let Some(id) = rpc::id(&value["id"]) {
                             if pending.len() >= 8192 {
@@ -212,13 +221,14 @@ pub async fn bridge_stdio(endpoint: Endpoint) -> Result<()> {
                     }
                     Route::Client(value) => transport_write(&mut output, &value).await?,
                     Route::Ignore => {}
-                    Route::Control { .. } => return Err(NetworkError::Protocol),
+                    Route::Control { .. } | Route::Manage { .. } => return Err(NetworkError::Protocol),
                 }
             }
             message = socket.next() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         let value = parse_line(&text)?;
+                        verify_backend(&value, expected.take())?;
                         transport_write(&mut output, &value).await?;
                         if value.get("method").is_none()
                             && (value.get("result").is_some() != value.get("error").is_some())
@@ -257,4 +267,17 @@ pub(super) fn parse_line(input: &str) -> Result<Value> {
     } else {
         Err(NetworkError::Protocol)
     }
+}
+
+// Fail closed with an older server that ignores the initialization extension.
+pub(super) fn verify_backend(value: &Value, expected: Option<&str>) -> Result<()> {
+    if let Some(name) = expected
+        && value.get("error").is_none()
+        && value["result"]["_meta"]["soulsteads-acp/backend"] != name
+    {
+        return Err(NetworkError::Configuration(
+            "server did not confirm the requested backend",
+        ));
+    }
+    Ok(())
 }

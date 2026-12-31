@@ -132,22 +132,25 @@ impl Client {
         endpoint: Endpoint,
         input: impl AsyncRead + Send + Unpin + 'static,
         mut output: impl AsyncWrite + Unpin,
+        backend: Option<&str>,
     ) -> Result<()> {
+        let mut expected = backend;
         let mut input = wire::incoming(input);
         let result = async {
             loop {
                 tokio::select! {
                     line = input.next() => {
                         let Some(line) = line else { break Ok(()); };
-                        match rpc::mapped_line(&line?, endpoint.workspace_alias.as_ref())? {
+                        match rpc::mapped_line(&line?, endpoint.workspace_alias.as_ref(), backend)? {
                             Route::Child(value) => {
                                 if let Some(value) = self.post(value).await? {
+                                    super::client::verify_backend(&value, expected.take())?;
                                     transport_write(&mut output, &value).await?;
                                 }
                             }
                             Route::Client(value) => transport_write(&mut output, &value).await?,
                             Route::Ignore => {}
-                            Route::Control { .. } => break Err(NetworkError::Protocol),
+                            Route::Control { .. } | Route::Manage { .. } => break Err(NetworkError::Protocol),
                         }
                     }
                     value = next_event(&mut self.connection) => {

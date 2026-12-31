@@ -1,8 +1,9 @@
 # Network ACP
 
 Use network ACP when a client cannot launch the agent directly on the same
-machine. The server operator chooses one trusted local harness, one
-workspace and one private profile before any client connects.
+machine. Choose a [multi-backend service](SERVICE.md) for live switching,
+direct stdio hosting, Agent Messaging and A2A tasks. The single-profile
+configuration below runs one trusted harness in a fixed workspace.
 
 | Goal | Path |
 | --- | --- |
@@ -76,7 +77,7 @@ upgrade sends the bearer as the HTTP `Authorization` header. The endpoint
 rejects query strings and browser Origin headers. An `Acp-Connection-Id`
 identifies one upgrade and carries no authority.
 
-The harness receives one ACP session per connection at the exact canonical
+Each harness receives one ACP session per connection at the exact canonical
 workspace. It can stream updates and request permission from the client. The
 wrapper offers one-time deny and, when `allow_approval` is explicitly enabled,
 one-time allow. The harness policy still decides when a request is needed and
@@ -237,7 +238,7 @@ make that command unavailable. For example, the Pi adapter implements `/session`
 statistics request. Only enable commands whose behavior you have verified
 for your configured adapter and version. `/retry` stays unavailable through
 this interface until same-session recovery with native receipts is qualified.
-No command creates a new session or automatically repeats a lost request.
+On a single-program profile, no command creates a new session or automatically repeats a lost request.
 
 Idle local command results have text updates and a normal ACP prompt result.
 For a client that supports concurrent requests, control responses during a

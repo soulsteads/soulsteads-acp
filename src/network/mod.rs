@@ -1,5 +1,6 @@
-//! Optional ACP v1 WebSocket transport for trusted harnesses and native clients.
+//! ACP v1 harness hosting over stdio, WebSocket and Streamable HTTP, plus optional A2A peers.
 
+mod a2a;
 mod client;
 mod commands;
 mod config;
@@ -7,13 +8,14 @@ mod http;
 mod http_client;
 mod json;
 mod opencode;
+mod router;
 mod rpc;
 mod server;
 
-pub use client::{NetworkClient, bridge_stdio};
+pub use client::{NetworkClient, bridge_backend, bridge_stdio};
 pub use config::{Endpoint, WorkspaceAlias};
 pub use opencode::bridge as bridge_opencode;
-pub use server::serve;
+pub use server::{serve, stdio};
 
 pub(crate) type Result<T> = std::result::Result<T, NetworkError>;
 

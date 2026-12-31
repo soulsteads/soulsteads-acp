@@ -25,6 +25,10 @@ The library clears the child environment by default. Supply only the profile
 variables the child needs in `Launch.env`, or explicitly opt into inheritance
 for a trusted local process. Do not put keys on the command line.
 
+For a service with multiple installed agents, copy the
+[example registry](../examples/service.json) and follow the
+[service guide](SERVICE.md). The SDK also supports direct launches.
+
 ## Check your exact version
 
 From a disposable workspace, run the built example with an absolute executable

@@ -1,4 +1,6 @@
-use soulsteads_acp::network::{Endpoint, NetworkError, bridge_opencode, bridge_stdio, serve};
+use soulsteads_acp::network::{
+    Endpoint, NetworkError, bridge_backend, bridge_opencode, bridge_stdio, serve, stdio,
+};
 use std::path::PathBuf;
 
 fn main() {
@@ -22,7 +24,9 @@ fn main() {
 async fn run() -> Result<(), NetworkError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args == ["--help"] || args == ["-h"] {
-        println!("Usage: soulsteads-acp <serve|connect|opencode> --config ABSOLUTE_JSON_PATH");
+        println!(
+            "Usage: soulsteads-acp <serve|stdio|connect|opencode> --config ABSOLUTE_JSON_PATH\n       soulsteads-acp connect --config ABSOLUTE_JSON_PATH --backend NAME"
+        );
         return Ok(());
     }
     if args == ["--version"] {
@@ -30,9 +34,18 @@ async fn run() -> Result<(), NetworkError> {
         return Ok(());
     }
     match args.as_slice() {
+        [command, flag, path, select, backend]
+            if command == "connect" && flag == "--config" && select == "--backend" =>
+        {
+            let name = backend
+                .to_str()
+                .ok_or(NetworkError::Configuration("invalid backend name"))?;
+            return bridge_backend(Endpoint::from_file(&PathBuf::from(path))?, Some(name)).await;
+        }
         [command, flag, path] if flag == "--config" => {
             let path = PathBuf::from(path);
             match command.to_str() {
+                Some("stdio") => return stdio(&path).await,
                 Some("serve") => return serve(&path).await,
                 Some("connect") => return bridge_stdio(Endpoint::from_file(&path)?).await,
                 Some("opencode") => return bridge_opencode(&path).await,
@@ -42,6 +55,6 @@ async fn run() -> Result<(), NetworkError> {
         _ => {}
     }
     Err(NetworkError::Configuration(
-        "expected <serve|connect|opencode> --config ABSOLUTE_JSON_PATH",
+        "expected <serve|stdio|connect|opencode> --config ABSOLUTE_JSON_PATH",
     ))
 }
