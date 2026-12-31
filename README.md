@@ -8,6 +8,8 @@ Soulsteads ACP is a Rust client library for the Agent Client Protocol (ACP). Bui
 
 [Add the released SDK](#add-acp-to-your-app) · [Connect from Rust](#use-it-from-rust) · [Supported agents](docs/HARNESSES.md) · [Optional developer example](#try-it)
 
+[Build and test the container image](docs/container-image.md)
+
 ## Add ACP to your app
 
 [Add the released SDK to your Cargo project](docs/CLIENT-GUIDE.md#install-the-sdk), then configure the ACP-capable agent your app will actually use. No terminal example or other service needs to run first. For the separate network CLI, [install a native ACP release](docs/RELEASES.md) and [configure your client and listener](docs/NETWORK.md).
