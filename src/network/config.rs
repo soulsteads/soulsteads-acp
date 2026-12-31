@@ -173,54 +173,6 @@ impl Controls {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn legacy_profile_allows_native_registry_command_names() {
-        let controls = json!({
-            "normalized_commands": true, "native_commands": ["config", "backend", "handoff"]
-        });
-        let mut profile: ServeFile = serde_json::from_value(json!({
-            "workspace": "/work", "program": "/usr/bin/true", "controls": controls
-        }))
-        .unwrap();
-        profile.prepare().unwrap();
-        profile.backends[profile.default_name()]
-            .controls
-            .validate_commands()
-            .unwrap();
-    }
-
-    #[test]
-    fn named_registry_reserves_its_builtin_command_names() {
-        for name in ["config", "backend", "handoff"] {
-            let mut profile: ServeFile = serde_json::from_value(json!({
-                "workspace": "/work", "default_backend": "agent", "backends": {
-                    "agent": {"program": "/usr/bin/true", "controls": {"native_commands": [name]}}
-                }
-            }))
-            .unwrap();
-            let result = profile.prepare().and_then(|()| {
-                profile.backends[profile.default_name()]
-                    .controls
-                    .validate_commands()
-            });
-            assert!(
-                matches!(
-                    result,
-                    Err(NetworkError::Configuration(
-                        "invalid operator native command allowlist"
-                    ))
-                ),
-                "{name}: {result:?}"
-            );
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TlsFiles {
@@ -428,4 +380,52 @@ pub(super) fn bytes(
         return Err(invalid());
     }
     Ok(contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_profile_allows_native_registry_command_names() {
+        let controls = json!({
+            "normalized_commands": true, "native_commands": ["config", "backend", "handoff"]
+        });
+        let mut profile: ServeFile = serde_json::from_value(json!({
+            "workspace": "/work", "program": "/usr/bin/true", "controls": controls
+        }))
+        .unwrap();
+        profile.prepare().unwrap();
+        profile.backends[profile.default_name()]
+            .controls
+            .validate_commands()
+            .unwrap();
+    }
+
+    #[test]
+    fn named_registry_reserves_its_builtin_command_names() {
+        for name in ["config", "backend", "handoff"] {
+            let mut profile: ServeFile = serde_json::from_value(json!({
+                "workspace": "/work", "default_backend": "agent", "backends": {
+                    "agent": {"program": "/usr/bin/true", "controls": {"native_commands": [name]}}
+                }
+            }))
+            .unwrap();
+            let result = profile.prepare().and_then(|()| {
+                profile.backends[profile.default_name()]
+                    .controls
+                    .validate_commands()
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(NetworkError::Configuration(
+                        "invalid operator native command allowlist"
+                    ))
+                ),
+                "{name}: {result:?}"
+            );
+        }
+    }
 }
