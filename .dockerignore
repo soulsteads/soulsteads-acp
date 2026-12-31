@@ -1,0 +1,18 @@
+# Send only the source and notices used by this image.
+**
+!LICENSE
+!NOTICE
+!THIRD-PARTY-NOTICES
+!THIRD-PARTY-NOTICES.sha256
+!Cargo.toml
+!Cargo.lock
+!src/**
+!tests/network.rs
+!tests/stdio.rs
+
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/__pycache__
+**/*.pyc
