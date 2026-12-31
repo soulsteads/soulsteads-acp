@@ -131,7 +131,10 @@ fn report(
 
 impl Policy {
     fn load(path: &Path) -> Result<Self> {
-        let config = load_profiles(path)?;
+        let mut config = load_profiles(path)?;
+        for profile in config.backends.values_mut().filter(|p| p.allow_resume) {
+            profile.bindings = Some(Arc::default());
+        }
         let listen = config
             .listen
             .ok_or(NetworkError::Configuration("missing listener"))?;

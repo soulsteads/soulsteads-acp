@@ -485,10 +485,14 @@ pub(super) fn request_scope(value: &Value) -> Result<(Scope, Option<&str>)> {
         "initialize" | "authenticate" | "session/new" | "session/list" if param.is_some() => {
             return Err(NetworkError::Protocol);
         }
+        // A load or resume is an attachment request on the connection.
+        // The session stream can only open after it succeeds.
+        "session/load" | "session/resume" => {
+            session_id(param.ok_or(NetworkError::Protocol)?).ok_or(NetworkError::Protocol)?;
+            return Ok((Scope::Connection, None));
+        }
         "session/prompt"
         | "session/cancel"
-        | "session/load"
-        | "session/resume"
         | "session/fork"
         | "session/set_mode"
         | "session/set_config_option"

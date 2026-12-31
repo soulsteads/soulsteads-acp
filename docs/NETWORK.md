@@ -118,8 +118,12 @@ connection. HTTP and WebSocket connection IDs are distinct.
 Open the connection SSE stream within ten seconds of initialization. Closing
 either subscribed stream ends the attachment and settles its child. A short
 acknowledgement window lets clients issue their closing DELETE after dropping
-SSE. It cannot reopen a stream or dispatch work. There is no event replay,
-saved-session attachment, automatic recovery, or cross-connection transfer.
+SSE. It cannot reopen a stream or dispatch work. There is no event replay
+or automatic recovery. Single-program profiles
+cannot reopen saved sessions. A [named profile with reattachment enabled](SERVICE.md#reopen-a-session-after-a-disconnect)
+accepts `session/load` or `session/resume` on the connection stream before
+attaching a session. Send the original ID in the parameters and omit the
+session header for this request.
 Use a qualified HTTP/2 client with a CA that authenticates this listener.
 
 Remote mode and string configuration controls require a separate operator
@@ -273,7 +277,7 @@ must provide cleanup. An interrupted operation may already have taken effect.
 | Local stdin closes on an idle bridge | Closes WSS or completes authenticated HTTPS DELETE for an initialized connection. |
 | Remote close with an unanswered request | Reports unknown outcome; emits no ACP terminal reply for the request. |
 
-Reconnect negotiates a fresh ACP connection. The current profile advertises
+Reconnect negotiates a fresh ACP connection. The single-program profile advertises
 neither loading nor resuming saved sessions. No prompt or permission is replayed.
 Inspect actual effects before making another request.
 

@@ -119,8 +119,11 @@ host with the endpoint, its private bearer file and any custom CA.
 Use `workspace_alias` to map an exact local directory to the remote workspace
 when paths differ. Files are not synchronized.
 
-Messaging handles its own `/backend` menu. Configure each approved Messaging
-launcher to use the bridge with a different initial selection. Merge this
+Messaging handles its own `/backend` menu and closes the previous connection
+when it switches. **Set `"allow_resume": true` inside each named server
+profile** that should reopen sessions. The [six-backend example](../examples/service.json)
+opts in. The native adapter must also support reattachment and have access
+to its saved session state. Configure each approved Messaging launcher to use the bridge with a different initial selection. Merge this
 fragment into the existing Messaging configuration and use absolute paths
 on that host.
 
@@ -149,10 +152,30 @@ A native ACP client can set `initialize.params._meta["soulsteads-acp/backend"]`
 to the exact name. The server confirms it under the same key in
 `result._meta`. The bridge checks the confirmation. A choice sets the initial
 backend only. Anyone with the ACP bearer can use every configured backend.
-Messaging controls which commands it forwards and may open a new connection
-when switching. This service supports one public session per connection.
-Disconnect closes all its workers. Saved-session loading and resuming after a
-disconnect are unavailable.
+Messaging controls which commands it forwards. Use a new Messaging chat to
+try the configuration, send a prompt, switch with `/backend codex`, then
+return with `/backend pi`. If the adapter cannot reopen the saved session,
+the switch fails without silently starting another conversation.
+
+### Reopen a session after a disconnect
+
+The network service supports one public session per connection. Disconnect
+stops all its workers. With `allow_resume` enabled, the service keeps an
+in-memory mapping for the initial backend after its process finishes cleanup
+with no pending operations. A new connection to that same backend can call
+`session/resume` or `session/load` according to the advertised capabilities.
+Supply the original public ID, exact workspace and empty MCP list. An active
+session, another profile's ID or an arbitrary native session ID is refused.
+A connection closing during a turn can leave an unknown outcome. No work
+is automatically retried.
+
+Only the initial backend's binding is retained. Live sessions created by
+`/backend` within a connection, stopped workers and A2A tasks do not
+create additional bindings. A profile retains at most 1,024 detached IDs.
+Restarting the service loses those mappings. The harness owns native history
+and may have stricter limits. Prefer resume for long conversations. History
+sent before a load response has a 32-update, 512 KiB limit. Direct stdio
+hosting has no reattachment across processes.
 
 ## Let a harness accept A2A tasks
 
