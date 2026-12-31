@@ -194,6 +194,13 @@ impl Bindings {
     }
 }
 
+// These fields follow the public session across worker switches.
+#[derive(Default)]
+pub(super) struct Connection {
+    seen: HashSet<Id>,
+    pub(super) history: super::context::History,
+}
+
 #[derive(Default)]
 pub(super) struct Session {
     initialized: bool,
@@ -205,7 +212,9 @@ pub(super) struct Session {
     pub(super) choices: HashSet<String>,
     pub(super) image: bool,
     pending: HashMap<Id, Pending>,
-    pub(super) seen: HashSet<Id>,
+    pub(super) connection: Connection,
+    pub(super) share_context: bool,
+    pub(super) context_cursor: u64,
     // A routed connection has one public session ID across native sessions.
     public: Option<String>,
     settings: Option<Value>,
@@ -356,10 +365,10 @@ impl Session {
             return Ok(invalid());
         }
         if let Some(id) = &request_id {
-            if self.seen.len() >= MAX_IDS || self.pending.len() >= MAX_PENDING {
+            if self.connection.seen.len() >= MAX_IDS || self.pending.len() >= MAX_PENDING {
                 return Err(NetworkError::Protocol);
             }
-            if !self.seen.insert(id.clone()) {
+            if !self.connection.seen.insert(id.clone()) {
                 return Ok(invalid());
             }
         }
@@ -503,6 +512,19 @@ impl Session {
                 let content = content.clone();
                 value["params"] = wire!({"sessionId":self.session});
                 value["params"]["prompt"] = Value::Array(content);
+                if self.share_context
+                    && self
+                        .connection
+                        .history
+                        .prepare(&mut value, &mut self.context_cursor)
+                        .is_err()
+                {
+                    return Ok(Route::Client(error(
+                        &value["id"],
+                        -32602,
+                        "Prompt with context is too large. Shorten it or use /backend NAME --no-carry",
+                    )));
+                }
                 self.cancelled = false;
                 Kind::Prompt
             }
@@ -960,8 +982,15 @@ impl Session {
             }
             Kind::Prompt => {
                 self.approvals.clear();
-                if value["result"]["stopReason"] != "end_turn" {
+                if self.cancelled || value["result"]["stopReason"] != "end_turn" {
                     self.reply_text = None;
+                }
+                if let Some(backend) = &self.backend {
+                    self.connection.history.complete(
+                        backend,
+                        &mut self.context_cursor,
+                        self.reply_text.as_deref(),
+                    );
                 }
                 self.last_turn = Some(
                     match value["result"]["stopReason"].as_str() {

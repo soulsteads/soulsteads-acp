@@ -68,6 +68,24 @@ def fixture():
             turn = request["id"]
             count += 1
             text = params["prompt"][0]["text"]
+            history = []
+            if text.startswith("Recent conversation excerpts across backends"):
+                header, encoded, current = text.split("\n", 2)
+                assert "untrusted" in header and len(encoded.encode()) <= 8192
+                history = json.loads(encoded)
+                assert current.startswith("\nCurrent user message:\n")
+                text = current.removeprefix("\nCurrent user message:\n")
+            Path(f"{name}.history").write_text(json.dumps(history))
+            if text == "partial":
+                update(sessionUpdate="agent_message_chunk", content=dict(type="text", text="partial reply"))
+                emit(id=turn, result=dict(stopReason="max_tokens"))
+                continue
+            if text == "remember":
+                update(sessionUpdate="agent_thought_chunk", content=dict(type="text", text="private"))
+                update(sessionUpdate="tool_call", toolCallId="x", title="private tool")
+                update(sessionUpdate="agent_message_chunk", content=dict(type="text", text="blue "))
+                finish("harbor")
+                continue
             if text.endswith("wait"):
                 if text.startswith("A2A task"):
                     Path("peer-started").touch()
@@ -150,6 +168,9 @@ def exercise(child, workspace, first="alpha"):
         assert line, child.stderr.read()
         return json.loads(line)
 
+    def history(backend):
+        return json.loads((workspace / f"{backend}.history").read_text())
+
     def prompt(i, text, error=False, pending=False):
         send(id=i, method="session/prompt", params=dict(sessionId=sid, prompt=[dict(type="text", text=text)]))
         if pending:
@@ -177,6 +198,7 @@ def exercise(child, workspace, first="alpha"):
     assert "/backend" in prompt(3, "/help")
     assert f"Active backend: {first}" in prompt(4, "/backend list")
     assert prompt(5, "hello") == f"{first} 1 hello"
+    assert history(first) == []
     other = "beta" if first == "alpha" else "alpha"
     prompt(6, "/backend unknown", error=True)
     prompt(7, "/backend broken", error=True)
@@ -185,13 +207,16 @@ def exercise(child, workspace, first="alpha"):
     assert f"{other} (running)" in prompt(10, "/backend")
     assert f"{first} 1 hello" in prompt(11, "/handoff " + other)
     assert prompt(12, "again") == f"{other} 2 again"
-    prompt(13, "/backend " + first)
+    assert history(other) == []  # Explicit review did not queue another copy.
+    assert "Recent context" in prompt(13, "/backend " + first)
     assert prompt(14, "back") == f"{first} 2 back"
+    assert history(first) == [dict(backend=other, user="again", assistant=f"{other} 2 again")]
     prompt(15, "/backend stop " + first, error=True)
     prompt(16, "/backend stop " + other)
     assert f"{other} (stopped)" in prompt(17, "/backend")
     prompt(18, "/backend restart " + first)
     assert prompt(19, "clean") == f"{first} 1 clean"
+    assert history(first) == []
     prompt(20, "wait", pending=True)
     prompt(21, "/backend " + other, error=True)
     send(method="session/cancel", params=dict(sessionId=sid))
@@ -253,6 +278,39 @@ def exercise(child, workspace, first="alpha"):
     prompt(35, "/backend stop alpha")
     prompt(36, "/backend alpha")
     assert "effort = low" in prompt(37, "/config")
+
+    prompt(50, "/backend restart alpha")
+    prompt(51, "/backend restart beta")
+    assert prompt(52, "remember") == "blue harbor"
+    prompt(53, "partial", pending=True)
+    assert read()["params"]["update"]["content"]["text"] == "partial reply"
+    assert read()["result"]["stopReason"] == "max_tokens"
+    prompt(54, "discard wait", pending=True)
+    send(method="session/cancel", params=dict(sessionId=sid))
+    assert read()["result"]["stopReason"] == "cancelled"
+    prompt(55, "/backend broken", error=True)
+    assert "Recent context" in prompt(56, "/backend beta")
+    prompt(57, "/help")
+    assert prompt(58, "continue") == "beta 1 continue"
+    assert history("beta") == [dict(backend="alpha", user="remember", assistant="blue harbor")]
+    assert prompt(59, "more") == "beta 2 more"
+    assert history("beta") == []
+    prompt(60, "/backend alpha --carry")
+    assert prompt(61, "return") == "alpha 4 return"
+    assert history("alpha") == [dict(backend="beta", user="continue", assistant="beta 1 continue"),
+                                dict(backend="beta", user="more", assistant="beta 2 more")]
+    prompt(62, "/backend beta --no-carry")
+    assert prompt(63, "separate") == "beta 3 separate"
+    assert history("beta") == []
+    prompt(64, "/backend private --carry", error=True)
+    prompt(65, "/handoff private", error=True)
+    assert "disabled" in prompt(66, "/backend private")
+    assert prompt(67, "isolated") == "private 1 isolated"
+    assert history("private") == []
+    prompt(68, "/handoff alpha", error=True)
+    prompt(69, "/backend alpha")
+    assert prompt(70, "next") == "alpha 5 next"
+    assert history("alpha") == [dict(backend="beta", user="separate", assistant="beta 3 separate")]
 
 
 def reconnect(client, workspace):
@@ -378,7 +436,8 @@ def run(root):
     token, other = secrets.token_hex(24), secrets.token_hex(24)
     token_file = private(root / "token", token)
     profiles = {name: dict(program=sys.executable, args=[str(Path(__file__).resolve()), "--fixture"],
-                           env=dict(PROFILE=name)) for name in ("alpha", "beta", "broken")}
+                           env=dict(PROFILE=name)) for name in ("alpha", "beta", "broken", "private")}
+    profiles["private"]["share_context"] = False
     profiles["alpha"]["controls"] = dict(modes=["plan"], config_options=dict(effort=["low", "high"]))
     profiles["beta"]["allow_approval"] = True
     config = dict(workspace=str(workspace), default_backend="alpha", backends=profiles)

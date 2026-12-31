@@ -154,6 +154,7 @@ impl<'a> Router<'a> {
             .clone()
             .unwrap_or_else(|| config.default_name().to_owned());
         session.bindings = config.backends[&active].bindings.clone();
+        session.share_context = config.backends[&active].share_context;
         let worker = Worker::spawn(&config.backends[&active], &config.workspace, session)?;
         Ok(Self {
             config,
@@ -280,6 +281,18 @@ impl<'a> Router<'a> {
                 None,
             )]);
         }
+        let (argument, carry) = if handoff {
+            (argument, None)
+        } else if let Some(name) = argument.strip_suffix(" --no-carry") {
+            (name.trim_end(), Some(false))
+        } else if let Some(name) = argument.strip_suffix(" --carry") {
+            (name.trim_end(), Some(true))
+        } else {
+            (argument, None)
+        };
+        if carry.is_some() && argument.contains(' ') {
+            return reject("Use /backend NAME with --carry or --no-carry");
+        }
         let (action, name) = if handoff {
             ("handoff", argument)
         } else {
@@ -290,6 +303,11 @@ impl<'a> Router<'a> {
         let Some(profile) = self.config.backends.get(name) else {
             return reject("Unknown backend. Use /backend list");
         };
+        if ((carry == Some(true) || handoff) && !profile.share_context)
+            || (handoff && !self.session().share_context)
+        {
+            return reject("Context sharing is disabled for this backend");
+        }
         match action {
             "stop" if name == self.active => {
                 return reject("Select another backend before stopping this one");
@@ -332,7 +350,7 @@ impl<'a> Router<'a> {
         };
         let image = self.session().image;
         let negotiated = *self.negotiated_image.get_or_insert(image);
-        let seen = std::mem::take(&mut self.session_mut().seen);
+        let connection = std::mem::take(&mut self.session_mut().connection);
         if action == "restart" || !self.workers.contains_key(name) {
             let public = self
                 .session()
@@ -343,7 +361,7 @@ impl<'a> Router<'a> {
                 Ok(worker) => worker,
                 Err(NetworkError::ChildCleanup) => return Err(NetworkError::ChildCleanup),
                 Err(_) => {
-                    self.session_mut().seen = seen;
+                    self.session_mut().connection = connection;
                     return Ok(vec![Route::Client(rpc::error(
                         &id,
                         -32000,
@@ -354,7 +372,11 @@ impl<'a> Router<'a> {
             // Never expand image support beyond the connection handshake.
             worker.session.backend = Some(name.to_owned());
             worker.session.image &= negotiated;
-            worker.session.seen.clear();
+            worker.session.share_context = profile.share_context;
+            worker.session.connection = Default::default();
+            if action == "restart" {
+                worker.session.context_cursor = connection.history.position();
+            }
             if let Some(previous) = self.workers.insert(name.to_owned(), worker) {
                 previous.finish().await?;
             }
@@ -363,14 +385,27 @@ impl<'a> Router<'a> {
         if matches!(action, "select" | "handoff") {
             self.active = name.to_owned();
         }
-        self.session_mut().seen = seen;
+        self.session_mut().connection = connection;
+        if handoff || carry == Some(false) {
+            self.session_mut().context_cursor = self.session().connection.history.position();
+        }
         if name == self.active {
             routes.extend(self.session_mut().snapshot());
         }
         if let Some(text) = brief {
             routes.push(self.session_mut().text_turn(id, text));
         } else {
-            let text = format!("{name} is running. Active backend: {}", self.active);
+            let mut text = format!("{name} is running. Active backend: {}", self.active);
+            if action == "select" {
+                let session = self.session();
+                if !session.share_context {
+                    text.push_str(". Context sharing is disabled for this backend.");
+                } else if carry == Some(false) {
+                    text.push_str(". Skipped prior conversation context.");
+                } else if session.context_cursor < session.connection.history.position() {
+                    text.push_str(". Recent context will accompany your next text prompt.");
+                }
+            }
             routes.push(self.session().local_result(&id, &text, true, None));
         }
         Ok(routes)

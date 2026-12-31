@@ -4,6 +4,7 @@ mod a2a;
 mod client;
 mod commands;
 mod config;
+mod context;
 mod http;
 mod http_client;
 mod json;
