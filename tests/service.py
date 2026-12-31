@@ -39,11 +39,18 @@ def fixture():
         params = request.get("params", {})
         if method == "initialize":
             assert "_meta" not in params
-            emit(id=request["id"], result=dict(protocolVersion=1, agentCapabilities={}))
+            emit(id=request["id"], result=dict(protocolVersion=1, agentCapabilities=dict(
+                loadSession=True, sessionCapabilities=dict(resume={}))))
         elif method == "session/new":
             assert params == dict(cwd=os.getcwd(), mcpServers=[])
+            Path(sid).write_text(name)
             modes = dict(currentModeId="plan", availableModes=[dict(id="plan", name="Plan")])
             emit(id=request["id"], result=dict(sessionId=sid, modes=modes, configOptions=settings))
+        elif method in ("session/resume", "session/load"):
+            sid = str(uuid.UUID(params["sessionId"]))
+            assert Path(sid).read_text() == name
+            assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
+            emit(id=request["id"], result={})
         elif method == "session/set_config_option":
             assert params == dict(sessionId=sid, configId="effort", value="high")
             settings[0]["currentValue"] = "high"
@@ -181,6 +188,48 @@ def exercise(child, workspace, first="alpha"):
     assert "effort = low" in prompt(37, "/config")
 
 
+def reconnect(client, workspace):
+    def call(child, i, method, **params):
+        print(json.dumps(dict(jsonrpc="2.0", id=i, method=method, params=params)),
+              file=child.stdin, flush=True)
+        while True:
+            msg = json.loads(child.stdout.readline())
+            if msg.get("id") == i:
+                return msg
+            assert msg["params"]["sessionId"] == public
+
+    def connect(name):
+        return process("connect", "--config", client, "--backend", name)
+
+    def initialize(child):
+        init = call(child, 1, "initialize", protocolVersion=1)
+        assert init["result"]["agentCapabilities"]["sessionCapabilities"]["resume"] == {}
+
+    with connect("alpha") as child:
+        initialize(child)
+        public = call(child, 2, "session/new", cwd=str(workspace))["result"]["sessionId"]
+        assert not (workspace / public).exists()
+        with connect("alpha") as other:
+            initialize(other)
+            assert "error" in call(other, 2, "session/resume", sessionId=public, cwd=str(workspace))
+    with connect("beta") as wrong:
+        initialize(wrong)
+        assert "error" in call(wrong, 2, "session/resume", sessionId=public, cwd=str(workspace))
+    for method in ("session/resume", "session/load"):
+        with connect("alpha") as other:
+            initialize(other)
+            assert "error" in call(other, 2, method, sessionId=public, cwd="/foreign")
+            for i in range(3, 23):
+                reply = call(other, i, method, sessionId=public, cwd=str(workspace))
+                if "result" in reply:
+                    break
+                time.sleep(0.05)
+            assert "result" in reply, reply
+            result = call(other, 30, "session/prompt", sessionId=public,
+                          prompt=[dict(type="text", text="after reattachment")])
+            assert result["result"]["stopReason"] == "end_turn"
+
+
 def peer(url, token, wrong, workspace):
     card = http.client.HTTPConnection(urlsplit(url).netloc, timeout=5)
     card.request("GET", "/.well-known/agent-card.json")
@@ -269,6 +318,8 @@ basicConstraints=critical,CA:FALSE
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                     "-config", cfg, "-keyout", key, "-out", cert], check=True, stderr=subprocess.PIPE)
     os.chmod(key, 0o600)
+    for name in ("alpha", "beta"):
+        profiles[name]["allow_resume"] = True
     profiles["beta"]["a2a"] = dict(listen="127.0.0.1:0", token_file=private(root / "peer", other))
     config.update(listen="127.0.0.1:0", token_file=token_file, streamable_http=True,
                   tls=dict(cert_file=cert, key_file=key))
@@ -278,6 +329,7 @@ basicConstraints=critical,CA:FALSE
         peer(a2a, other, token, workspace)
         for endpoint in [address, address.replace("wss:", "https:")]:
             client = private(root / "client.json", dict(endpoint=endpoint, token_file=token_file, ca_file=cert))
+            reconnect(client, workspace)
             with process("connect", "--config", client, "--backend", "missing") as bad:
                 print(json.dumps(dict(jsonrpc="2.0", id=1, method="initialize",
                                       params=dict(protocolVersion=1))), file=bad.stdin, flush=True)

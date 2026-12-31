@@ -140,6 +140,7 @@ impl<'a> Router<'a> {
             .initial_backend
             .clone()
             .unwrap_or_else(|| config.default_name().to_owned());
+        session.bindings = config.backends[&active].bindings.clone();
         let worker = Worker::spawn(&config.backends[&active], &config.workspace, session)?;
         Ok(Self {
             config,
@@ -164,7 +165,15 @@ impl<'a> Router<'a> {
 
     pub(super) async fn finish(self) -> Result<()> {
         // Give every process its EOF grace in parallel, even on cleanup errors.
-        let results = join_all(self.workers.into_values().map(Worker::finish)).await;
+        let results = join_all(self.workers.into_values().map(|worker| async move {
+            let binding = worker.session.detachable();
+            worker.finish().await?;
+            if let Some((bindings, public, native)) = binding {
+                bindings.save(public, native);
+            }
+            Ok(())
+        }))
+        .await;
         results.into_iter().collect()
     }
 

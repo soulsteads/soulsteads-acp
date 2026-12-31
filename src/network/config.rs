@@ -58,6 +58,10 @@ pub(super) struct Backend {
     #[serde(default)]
     pub(super) controls: Controls,
     pub(super) a2a: Option<Peer>,
+    #[serde(default)]
+    pub(super) allow_resume: bool,
+    #[serde(skip)]
+    pub(super) bindings: Option<Arc<super::rpc::Bindings>>,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +93,8 @@ impl ServeFile {
                     allow_approval: self.allow_approval,
                     controls: self.controls.take().unwrap_or_default(),
                     a2a: None,
+                    allow_resume: false,
+                    bindings: None,
                 },
             );
         } else if self.default_backend.is_none()

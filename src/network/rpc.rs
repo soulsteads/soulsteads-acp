@@ -8,8 +8,9 @@ use serde_json::json;
 macro_rules! wire {
     ($($contents:tt)*) => { Value::from(json!($($contents)*)) };
 }
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -95,9 +96,34 @@ impl Route {
     }
 }
 
+/// Only IDs issued by this listener for this exact profile can be reopened.
+/// Claiming removes a binding until the attached process has shut down.
+#[derive(Default)]
+pub(super) struct Bindings(Mutex<VecDeque<(String, String)>>);
+
+impl Bindings {
+    fn claim(&self, public: &str) -> Option<String> {
+        let mut idle = self.0.lock().expect("session bindings");
+        let index = idle.iter().position(|(key, _)| key == public)?;
+        idle.remove(index).map(|(_, native)| native)
+    }
+
+    pub(super) fn save(&self, public: String, native: String) {
+        let mut idle = self.0.lock().expect("session bindings");
+        if idle.len() >= 1024 {
+            idle.pop_front();
+        }
+        idle.push_back((public, native));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Session {
     initialized: bool,
+    pub(super) bindings: Option<Arc<Bindings>>,
+    load: bool,
+    resume: bool,
+    attaching: Option<(String, String)>,
     pub(super) initial_backend: Option<String>,
     pub(super) choices: HashSet<String>,
     pub(super) image: bool,
@@ -171,6 +197,17 @@ impl Session {
             catalog: normalized_commands.then(Catalog::default),
             ..Self::default()
         }
+    }
+
+    pub(super) fn detachable(&self) -> Option<(Arc<Bindings>, String, String)> {
+        if self.has_pending() || !(self.load || self.resume) {
+            return None;
+        }
+        Some((
+            self.bindings.clone()?,
+            self.public.clone()?,
+            self.session.clone()?,
+        ))
     }
 
     pub(super) fn managed(public: String) -> Self {
@@ -293,7 +330,9 @@ impl Session {
                 Kind::Initialize
             }
             _ if !self.initialized => return reject(-32600, "Initialize the connection first"),
-            "session/new" if self.session.is_none() && !self.pending(Kind::New) => {
+            "session/new" | "session/load" | "session/resume"
+                if self.session.is_none() && !self.pending(Kind::New) =>
+            {
                 let params = &value["params"];
                 if params["cwd"].as_str() != workspace.to_str()
                     || !empty(params.get("mcpServers"))
@@ -305,7 +344,27 @@ impl Session {
                         "Session workspace or capabilities are outside the profile",
                     );
                 }
-                value["params"] = wire!({"cwd":workspace,"mcpServers":[]});
+                if method == "session/new" {
+                    value["params"] = wire!({"cwd":workspace,"mcpServers":[]});
+                } else {
+                    let supported = if method == "session/load" {
+                        self.load
+                    } else {
+                        self.resume
+                    };
+                    if !supported {
+                        return reject(-32601, "Session attachment unavailable");
+                    }
+                    let Some(public) = params["sessionId"].as_str() else {
+                        return reject(-32602, "Missing session ID");
+                    };
+                    let Some(native) = self.bindings.as_ref().and_then(|b| b.claim(public)) else {
+                        return reject(-32602, "Unknown or busy session for this backend");
+                    };
+                    let request = wire!({"cwd":workspace,"mcpServers":[],"sessionId":native});
+                    self.attaching = Some((public.to_owned(), native));
+                    value["params"] = request;
+                }
                 Kind::New
             }
             "session/prompt" if self.matches_client(&value) => {
@@ -716,6 +775,11 @@ impl Session {
                     .ok_or(NetworkError::Protocol)?;
                 result.insert("authMethods".into(), wire!([]));
                 let capabilities = result.get("agentCapabilities");
+                self.load = self.bindings.is_some()
+                    && capabilities.is_some_and(|caps| caps["loadSession"].as_bool() == Some(true));
+                self.resume = self.bindings.is_some()
+                    && capabilities
+                        .is_some_and(|caps| caps["sessionCapabilities"]["resume"].is_object());
                 self.image = capabilities
                     .and_then(|caps| caps.pointer("/promptCapabilities/image"))
                     .and_then(Value::as_bool)
@@ -723,7 +787,7 @@ impl Session {
                 result.insert(
                     "agentCapabilities".into(),
                     wire!({
-                        "loadSession":false,
+                        "loadSession":self.load,
                         "mcpCapabilities":{"http":false,"sse":false},
                         "promptCapabilities":{
                             "image":self.image,
@@ -731,6 +795,12 @@ impl Session {
                         }
                     }),
                 );
+                if self.resume {
+                    result
+                        .get_mut("agentCapabilities")
+                        .expect("projected capabilities")["sessionCapabilities"] =
+                        wire!({"resume":{}});
+                }
                 if let Some(meta) = result.get_mut("_meta").and_then(Value::as_object_mut) {
                     meta.remove("connectionId");
                 }
@@ -747,14 +817,39 @@ impl Session {
             Kind::New => {
                 let mut early = std::mem::take(&mut self.early);
                 self.early_bytes = 0;
+                let attaching = self.attaching.take();
                 if value.get("result").is_none() {
+                    if let Some((public, native)) = attaching {
+                        self.bindings
+                            .as_ref()
+                            .expect("claimed binding")
+                            .save(public, native);
+                    }
                     return Ok(vec![Route::Client(value)]);
                 }
-                self.session = Some(
-                    option_id(&value["result"]["sessionId"])
-                        .ok_or(NetworkError::Protocol)?
-                        .to_owned(),
-                );
+                let new = attaching.is_none();
+                if let Some((public, native)) = attaching {
+                    if matches!(value["result"], Value::Null) {
+                        value["result"] = wire!({});
+                    }
+                    let result = value["result"]
+                        .as_object_mut()
+                        .ok_or(NetworkError::Protocol)?;
+                    if result
+                        .remove("sessionId")
+                        .is_some_and(|id| id.as_str() != Some(&native))
+                    {
+                        return Err(NetworkError::Protocol);
+                    }
+                    self.public = Some(public);
+                    self.session = Some(native);
+                } else {
+                    self.session = Some(
+                        option_id(&value["result"]["sessionId"])
+                            .ok_or(NetworkError::Protocol)?
+                            .to_owned(),
+                    );
+                }
                 let has_settings = value["result"].get("configOptions").is_some();
                 let has_modes = value["result"].get("modes").is_some();
                 self.controls.project_modes(&mut value["result"], controls);
@@ -772,7 +867,7 @@ impl Session {
                         }
                 });
                 self.settings = value["result"].get("configOptions").cloned();
-                if let Some(public) = &self.public {
+                if new && let Some(public) = &self.public {
                     value["result"]["sessionId"] = wire!(public);
                 }
                 let mut outgoing = vec![Route::Client(value)];
@@ -782,6 +877,11 @@ impl Session {
                         .flat_map(|update| self.accept_update(update, controls)),
                 );
                 outgoing.extend(self.catalog_update());
+                // History belongs to the load, before any new prompt. HTTP
+                // queues it on the session stream until the client subscribes.
+                if !new {
+                    outgoing.rotate_left(1);
+                }
                 return Ok(outgoing);
             }
             Kind::Prompt => {

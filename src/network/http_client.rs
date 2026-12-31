@@ -57,8 +57,9 @@ pub(super) struct Client {
     live_callbacks: HashSet<Id>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Pending {
+    attachment: Option<String>,
     kind: Reply,
     scope: Scope,
 }
@@ -347,14 +348,27 @@ impl Client {
         }
         if let Some(id) = id {
             let kind = match method {
-                "session/new" => Reply::New,
+                "session/new" | "session/load" | "session/resume" => Reply::New,
                 "session/prompt" => {
                     self.prompts.push_back(id.clone());
                     Reply::Prompt
                 }
                 _ => Reply::Other,
             };
-            self.pending.insert(id, Pending { kind, scope });
+            let attachment = match method {
+                "session/load" | "session/resume" => {
+                    session_id(&value["params"]["sessionId"]).map(str::to_owned)
+                }
+                _ => None,
+            };
+            self.pending.insert(
+                id,
+                Pending {
+                    kind,
+                    scope,
+                    attachment,
+                },
+            );
         }
         Ok(None)
     }
@@ -468,7 +482,7 @@ impl Client {
             let pending = self
                 .pending
                 .get(&id)
-                .copied()
+                .cloned()
                 .ok_or(NetworkError::Protocol)?;
             if pending.scope != scope
                 || value.get("result").is_some() == value.get("error").is_some()
@@ -477,7 +491,18 @@ impl Client {
             }
             if let Some(result) = value.get("result") {
                 if pending.kind == Reply::New {
-                    let session = session_id(&result["sessionId"]).ok_or(NetworkError::Protocol)?;
+                    let session = match pending.attachment.as_deref() {
+                        Some(requested) => {
+                            if result
+                                .get("sessionId")
+                                .is_some_and(|id| session_id(id) != Some(requested))
+                            {
+                                return Err(NetworkError::Protocol);
+                            }
+                            requested
+                        }
+                        None => session_id(&result["sessionId"]).ok_or(NetworkError::Protocol)?,
+                    };
                     if draining || self.session_id.is_some() || scope != Scope::Connection {
                         return Err(NetworkError::Protocol);
                     }
